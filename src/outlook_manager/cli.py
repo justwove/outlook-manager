@@ -19,10 +19,12 @@ from .outlook import (
     appointment_to_dict,
     associated_appointment,
     build_mail_filter,
+    contact_to_dict,
     forward_item,
     mail_to_dict,
     norm,
 )
+from .gal import search_gal
 
 DATE_FORMATS = ("%Y-%m-%d %H:%M", "%Y-%m-%d", "%d/%m/%Y %H:%M", "%d/%m/%Y")
 
@@ -358,6 +360,144 @@ def mail_forward(entry_id, recipients, message, send, as_json):
         return
     click.echo(f"Transfert « {result['subject']} » → {', '.join(result['to'])} : "
                f"{result['action']}.")
+
+
+def print_contact(index, contact):
+    if contact["type"] == "liste de distribution":
+        click.echo(f"{index:>3}. {contact['name']} "
+                   f"(liste de distribution, {contact['members']} membres)")
+        click.echo(f"        id {contact['entry_id']}")
+        return
+    header = contact["name"]
+    extra = " — ".join(p for p in (contact["company"], contact["job_title"]) if p)
+    if extra:
+        header += f" — {extra}"
+    click.echo(f"{index:>3}. {header}")
+    details = "  ".join(p for p in (
+        f"email : {', '.join(contact['emails'])}" if contact["emails"] else "",
+        f"tél : {contact['phone']}" if contact["phone"] else "",
+        f"mobile : {contact['mobile']}" if contact["mobile"] else "",
+    ) if p)
+    if details:
+        click.echo(f"        {details}")
+    click.echo(f"        id {contact['entry_id']}")
+
+
+def print_gal_entry(index, entry):
+    header = entry["name"]
+    if entry["type"] != "personne":
+        header += f" [{entry['type']}]"
+    click.echo(f"{index:>3}. {header}")
+    details = "  ".join(p for p in (
+        f"email : {entry['smtp']}" if entry["smtp"] else "",
+        f"tél : {entry['phone']}" if entry["phone"] else "",
+    ) if p)
+    if details:
+        click.echo(f"        {details}")
+
+
+# --- Contacts ---
+
+
+@cli.group()
+def contacts():
+    """Lister et rechercher les contacts, résoudre un nom dans l'annuaire."""
+
+
+@contacts.command("list")
+@click.argument("folder", required=False, default="contacts")
+@click.option("--limit", type=int, default=50, show_default=True)
+@store_option
+@json_option
+@com_guard
+def contacts_list(folder, limit, store_name, as_json):
+    """Liste les contacts du dossier Contacts (ou d'un sous-dossier)."""
+    session = OutlookSession()
+    target = session.resolve_folder(folder, store_name)
+    results = [contact_to_dict(c) for c in session.list_contacts(target, limit)]
+    if as_json:
+        emit_json(results)
+        return
+    if not results:
+        click.echo("Aucun contact.")
+        return
+    for index, contact in enumerate(results, 1):
+        print_contact(index, contact)
+
+
+@contacts.command("search")
+@click.argument("query")
+@click.option("--gal", "use_gal", is_flag=True,
+              help="Chercher dans l'annuaire d'entreprise (GAL) comme la "
+                   "saisie semi-automatique d'Outlook.")
+@click.option("--folder", default="contacts", show_default=True,
+              help="Dossier de contacts dans lequel chercher (sans --gal).")
+@click.option("--limit", type=int, default=50, show_default=True)
+@store_option
+@json_option
+@com_guard
+def contacts_search(query, use_gal, folder, limit, store_name, as_json):
+    """Recherche dans les contacts (nom, adresses email, société).
+
+    Avec --gal, la recherche interroge l'annuaire d'entreprise et renvoie
+    toutes les correspondances, comme quand on commence à taper un nom dans
+    le champ À d'Outlook.
+
+    Exemples :
+
+        olm contacts search dupont
+
+        olm contacts search marie --gal
+
+        olm contacts search "@exemple.com"
+    """
+    if use_gal:
+        results = search_gal(query, limit)
+        if as_json:
+            emit_json(results)
+            return
+        if not results:
+            click.echo("Aucune correspondance dans l'annuaire.")
+            return
+        for index, entry in enumerate(results, 1):
+            print_gal_entry(index, entry)
+        return
+    session = OutlookSession()
+    target = session.resolve_folder(folder, store_name)
+    results = [contact_to_dict(c)
+               for c in session.search_contacts(target, query, limit)]
+    if as_json:
+        emit_json(results)
+        return
+    if not results:
+        click.echo("Aucun contact trouvé.")
+        return
+    for index, contact in enumerate(results, 1):
+        print_contact(index, contact)
+
+
+@contacts.command("resolve")
+@click.argument("name")
+@json_option
+@com_guard
+def contacts_resolve(name, as_json):
+    """Résout un nom dans l'annuaire complet (contacts + GAL Exchange).
+
+    Exemple : olm contacts resolve "jean dupont"
+    """
+    session = OutlookSession()
+    data = session.resolve_recipient(name)
+    if as_json:
+        emit_json(data)
+        return
+    click.echo(f"Nom     : {data['name']}")
+    if data.get("smtp"):
+        click.echo(f"Email   : {data['smtp']}")
+    for label, key in (("Société", "company"), ("Fonction", "job_title"),
+                       ("Service", "department"), ("Tél", "phone"),
+                       ("Mobile", "mobile")):
+        if data.get(key):
+            click.echo(f"{label:<8}: {data[key]}")
 
 
 # --- Invitations de réunion ---

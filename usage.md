@@ -81,6 +81,40 @@ Notes :
   changez avec `--folder`) ;
 - la recherche dans le corps peut être lente sur de très gros dossiers.
 
+## Contacts
+
+```powershell
+olm contacts list                        # contacts du dossier Contacts
+olm contacts search dupont               # par nom, email ou société
+olm contacts search "@exemple.com"       # tous les contacts d'un domaine
+olm contacts search "Exemple SA" --limit 10 --json
+```
+
+Sans option, la recherche porte sur vos **contacts personnels** (dossier
+Contacts). Avec `--gal`, elle interroge l'**annuaire d'entreprise** (liste
+d'adresses globale Exchange) et renvoie **toutes les correspondances**, comme
+la saisie semi-automatique du champ « À » d'Outlook :
+
+```powershell
+olm contacts search marie --gal                  # toutes les Marie de l'annuaire
+olm contacts search "dupont j" --gal --limit 10  # nom + initiale du prénom
+olm contacts search durand --gal --json
+```
+
+La correspondance `--gal` suit la règle d'Outlook (ANR) : elle s'applique au
+**début** du nom, du prénom ou de l'alias. Si le profil contient plusieurs
+comptes Exchange, tous les annuaires sont interrogés (champ `gal` en JSON).
+
+Pour résoudre un nom **unique** avec ses détails complets (service,
+téléphones) :
+
+```powershell
+olm contacts resolve "jean dupont"       # nom complet ou adresse
+```
+
+`resolve` renvoie l'adresse SMTP, la société, la fonction et les téléphones si
+l'annuaire les fournit ; le nom doit correspondre à une seule personne.
+
 ## Invitations de réunion (Teams / non Teams)
 
 Liste les demandes de réunion, annulations et réponses reçues :

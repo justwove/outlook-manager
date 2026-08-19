@@ -2,9 +2,10 @@
 
 CLI Python (`olm`) pour piloter **Outlook classique** sous Windows via COM
 (Outlook Object Model) : lister les dossiers et les mails, lire, rechercher
-(corps ou titre seul), identifier les invitations de réunion Teams / non
-Teams, lister les rendez-vous d'une plage de dates, et transférer mails et
-rendez-vous.
+(corps, titre seul ou pièces jointes), identifier les invitations de réunion
+Teams / non Teams, lister les rendez-vous d'une plage de dates, transférer
+mails et rendez-vous, et rechercher les contacts (personnels ou annuaire
+Exchange).
 
 ```powershell
 pipx install .

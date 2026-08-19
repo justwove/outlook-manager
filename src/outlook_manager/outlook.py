@@ -20,6 +20,8 @@ class OutlookError(RuntimeError):
 
 OL_MAIL = 43
 OL_APPOINTMENT = 26
+OL_CONTACT = 40
+OL_DISTRIBUTION_LIST = 69
 
 MEETING_KINDS = {
     53: "demande",
@@ -69,6 +71,15 @@ DASL_RECEIVED = "urn:schemas:httpmail:datereceived"
 DASL_HAS_ATTACHMENT = "urn:schemas:httpmail:hasattachment"
 DASL_MESSAGE_CLASS = "http://schemas.microsoft.com/mapi/proptag/0x001A001F"
 PR_ATTACHMENT_HIDDEN = "http://schemas.microsoft.com/mapi/proptag/0x7FFE000B"
+
+DASL_CONTACT_FIELDS = (
+    "urn:schemas:contacts:cn",        # nom complet
+    "urn:schemas:contacts:fileas",    # nom de classement
+    "urn:schemas:contacts:email1",
+    "urn:schemas:contacts:email2",
+    "urn:schemas:contacts:email3",
+    "urn:schemas:contacts:o",         # société
+)
 
 
 def norm(text: str) -> str:
@@ -141,6 +152,13 @@ def build_mail_filter(query=None, subject_only=False, sender=None,
     if not clauses:
         raise OutlookError("Aucun critère de recherche fourni.")
     return "@SQL=" + " AND ".join(clauses)
+
+
+def build_contact_filter(query: str) -> str:
+    """Filtre DASL sur nom, adresses email et société d'un contact."""
+    q = _dasl_escape(query)
+    ors = " OR ".join(f'"{f}" LIKE \'%{q}%\'' for f in DASL_CONTACT_FIELDS)
+    return f"@SQL=({ors})"
 
 
 class OutlookSession:
@@ -285,6 +303,49 @@ class OutlookSession:
                 break
         return results
 
+    # --- Contacts ---
+
+    def list_contacts(self, folder, limit=50):
+        items = folder.Items
+        _safe(lambda: items.Sort("[FileAs]"))
+        return _iter_items(items, limit)
+
+    def search_contacts(self, folder, query, limit=50):
+        items = folder.Items.Restrict(build_contact_filter(query))
+        _safe(lambda: items.Sort("[FileAs]"))
+        return _iter_items(items, limit)
+
+    def resolve_recipient(self, text):
+        """Résout un nom ou une adresse dans l'annuaire complet (contacts
+        personnels + liste d'adresses globale Exchange)."""
+        recipient = self.ns.CreateRecipient(text)
+        recipient.Resolve()
+        if not recipient.Resolved:
+            raise OutlookError(
+                f"« {text} » est introuvable ou ambigu dans l'annuaire. "
+                "Précisez le nom (prénom + nom) ou l'adresse complète."
+            )
+        entry = recipient.AddressEntry
+        data = {
+            "name": _safe(lambda: entry.Name, "") or "",
+            "address": _safe(lambda: entry.Address, "") or "",
+            "smtp": "",
+        }
+        if _safe(lambda: entry.Type, "") == "EX":
+            user = _safe(lambda: entry.GetExchangeUser())
+            if user:
+                data.update({
+                    "smtp": _safe(lambda: user.PrimarySmtpAddress, "") or "",
+                    "company": _safe(lambda: user.CompanyName, "") or "",
+                    "job_title": _safe(lambda: user.JobTitle, "") or "",
+                    "department": _safe(lambda: user.Department, "") or "",
+                    "phone": _safe(lambda: user.BusinessTelephoneNumber, "") or "",
+                    "mobile": _safe(lambda: user.MobileTelephoneNumber, "") or "",
+                })
+        else:
+            data["smtp"] = data["address"]
+        return data
+
     # --- Calendrier ---
 
     def appointments_between(self, folder, start, end, max_items=5000):
@@ -413,6 +474,34 @@ def meeting_to_dict(item):
         "end": to_datetime(_safe(lambda: appointment.End) if appointment else None),
         "location": (_safe(lambda: appointment.Location, "") if appointment else "") or "",
         "teams": is_teams(item, appointment),
+    }
+
+
+def contact_to_dict(item):
+    klass = _safe(lambda: item.Class)
+    if klass == OL_DISTRIBUTION_LIST:
+        return {
+            "entry_id": _safe(lambda: item.EntryID, ""),
+            "type": "liste de distribution",
+            "name": _safe(lambda: item.DLName, "") or
+                    _safe(lambda: item.Subject, "") or "(sans nom)",
+            "members": _safe(lambda: item.MemberCount, 0),
+        }
+    emails = [e for e in (
+        _safe(lambda: item.Email1Address, ""),
+        _safe(lambda: item.Email2Address, ""),
+        _safe(lambda: item.Email3Address, ""),
+    ) if e]
+    return {
+        "entry_id": _safe(lambda: item.EntryID, ""),
+        "type": "contact",
+        "name": _safe(lambda: item.FullName, "") or
+                _safe(lambda: item.FileAs, "") or "(sans nom)",
+        "company": _safe(lambda: item.CompanyName, "") or "",
+        "job_title": _safe(lambda: item.JobTitle, "") or "",
+        "emails": emails,
+        "phone": _safe(lambda: item.BusinessTelephoneNumber, "") or "",
+        "mobile": _safe(lambda: item.MobileTelephoneNumber, "") or "",
     }
 
 
