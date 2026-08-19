@@ -519,10 +519,70 @@ def appointment_to_dict(item):
     }
 
 
+def _forward_action(item):
+    """Action « Transférer » de l'élément, cherchée par nom avec tolérance
+    (le nom peut être localisé selon le profil)."""
+    try:
+        for action in item.Actions:
+            if norm(_safe(lambda: action.Name, "")) in ("forward", "transferer"):
+                return action
+    except (pythoncom.com_error, AttributeError):
+        pass
+    return None
+
+
+def _create_forward(item):
+    """Crée l'ébauche de transfert d'un élément.
+
+    MailItem et MeetingItem exposent Forward(), mais AppointmentItem
+    (Class 26) ne l'a pas dans la bibliothèque de types Outlook : on passe
+    alors par l'action « Forward » (équivalent du bouton Transférer de
+    l'interface, qui produit une vraie demande de réunion), puis par
+    ForwardAsVcal() (mail avec pièce jointe .ics) en dernier recours.
+    """
+    if _safe(lambda: item.Class) != OL_APPOINTMENT:
+        try:
+            return item.Forward()
+        except (AttributeError, pythoncom.com_error):
+            pass
+    action = _forward_action(item)
+    if action is not None:
+        try:
+            return action.Execute()
+        except pythoncom.com_error:
+            pass
+    try:
+        return item.ForwardAsVcal()
+    except (AttributeError, pythoncom.com_error) as exc:
+        raise OutlookError(
+            "Impossible de transférer cet élément : ni Forward(), ni action "
+            "« Transférer », ni ForwardAsVcal() ne sont disponibles."
+        ) from exc
+
+
+def _meeting_inspector_open(item):
+    """Vrai si une fenêtre de réunion/rendez-vous est ouverte dans Outlook.
+
+    Display() sur un nouvel élément reste bloqué tant qu'un inspecteur de
+    réunion est ouvert (vérifié sur Outlook 16.0) ; dans ce cas on
+    enregistre le brouillon au lieu de l'afficher.
+    """
+    try:
+        inspectors = item.Application.Inspectors
+        for index in range(inspectors.Count):
+            current = inspectors.Item(index + 1).CurrentItem
+            klass = _safe(lambda: current.Class)
+            if klass in MEETING_KINDS or klass == OL_APPOINTMENT:
+                return True
+    except (pythoncom.com_error, AttributeError):
+        pass
+    return False
+
+
 def forward_item(item, recipients, message=None, send=False):
     """Transfère un mail ou un rendez-vous. Brouillon affiché par défaut,
     envoi direct si send=True."""
-    forward = item.Forward()
+    forward = _create_forward(item)
     for address in recipients:
         forward.Recipients.Add(address)
     forward.Recipients.ResolveAll()
@@ -533,11 +593,18 @@ def forward_item(item, recipients, message=None, send=False):
                 forward.HTMLBody = f"<p>{note}</p>" + (forward.HTMLBody or "")
             else:
                 forward.Body = message + "\r\n\r\n" + (forward.Body or "")
-        except pythoncom.com_error:
-            forward.Body = message + "\r\n\r\n" + (forward.Body or "")
+        except (AttributeError, pythoncom.com_error):
+            try:
+                forward.Body = message + "\r\n\r\n" + (forward.Body or "")
+            except (AttributeError, pythoncom.com_error):
+                pass
     if send:
         forward.Send()
         action = "envoyé"
+    elif _meeting_inspector_open(forward):
+        forward.Save()
+        action = ("brouillon enregistré dans Brouillons (une fenêtre de "
+                  "réunion ouverte dans Outlook empêche l'affichage)")
     else:
         forward.Display()
         action = "brouillon ouvert dans Outlook"

@@ -145,6 +145,11 @@ olm calendar list --store "partagée" --json
 Par défaut, un **brouillon s'ouvre dans Outlook** pour relecture ; ajoutez
 `--send` pour envoyer immédiatement.
 
+> Note : si une fenêtre de réunion est déjà ouverte dans Outlook, celui-ci ne
+> peut pas afficher un nouveau brouillon (limitation d'Outlook). Dans ce cas
+> le brouillon est **enregistré dans le dossier Brouillons** au lieu d'être
+> ouvert, et le champ `action` du résultat l'indique.
+
 ```powershell
 # Transférer un mail
 olm mail forward <ENTRY_ID> --to alice@exemple.com
