@@ -72,6 +72,8 @@ DASL_HAS_ATTACHMENT = "urn:schemas:httpmail:hasattachment"
 DASL_MESSAGE_CLASS = "http://schemas.microsoft.com/mapi/proptag/0x001A001F"
 PR_ATTACHMENT_HIDDEN = "http://schemas.microsoft.com/mapi/proptag/0x7FFE000B"
 
+CALENDAR_SWEEP_COLUMNS = ("Start", "End", "Subject", "Location")
+
 DASL_CONTACT_FIELDS = (
     "urn:schemas:contacts:cn",        # nom complet
     "urn:schemas:contacts:fileas",    # nom de classement
@@ -100,6 +102,23 @@ def to_datetime(value):
         )
     except (AttributeError, ValueError):
         return None
+
+
+def _minute(value):
+    """Tronque un datetime à la minute (clé de jointure stable)."""
+    return value.replace(second=0, microsecond=0) if value else None
+
+
+def _list_separator():
+    """Séparateur de liste Windows (« ; » sur les systèmes français) —
+    SetColumns le suit au lieu de la virgule documentée."""
+    try:
+        import win32api
+
+        LOCALE_USER_DEFAULT, LOCALE_SLIST = 0x0400, 0x000C
+        return win32api.GetLocaleInfo(LOCALE_USER_DEFAULT, LOCALE_SLIST) or ","
+    except Exception:
+        return ","
 
 
 def fmt_jet(d: dt.datetime) -> str:
@@ -289,13 +308,14 @@ class OutlookSession:
 
     def list_invitations(self, folder, teams=None, limit=50):
         """Invitations du dossier ; teams=True (Teams seulement), False (hors Teams),
-        None (toutes)."""
+        None (toutes). Sans filtre, la détection Teams se fonde sur le lieu
+        seulement ; avec filtre, le corps est lu pour les cas indécis."""
         dasl = f'@SQL="{DASL_MESSAGE_CLASS}" LIKE \'IPM.Schedule.Meeting%\''
         items = folder.Items.Restrict(dasl)
         items.Sort("[ReceivedTime]", True)
         results = []
         for item in _iter_items(items, None):
-            info = meeting_to_dict(item)
+            info = meeting_to_dict(item, check_body=teams is not None)
             if teams is not None and info["teams"] is not teams:
                 continue
             results.append(info)
@@ -349,16 +369,164 @@ class OutlookSession:
     # --- Calendrier ---
 
     def appointments_between(self, folder, start, end, max_items=5000):
-        """Rendez-vous entre deux dates, occurrences récurrentes développées."""
+        """Rendez-vous entre deux dates (récurrences développées), en dicts.
+
+        Optimisé pour les grandes plages : chaque occurrence n'est lue que
+        sur 4 colonnes mises en cache (Start, End, Subject, Location), et le
+        reste (entry_id, organisateur, journée entière, récurrence) provient
+        d'une Table lue en masse, jointe par objet — avec lecture directe de
+        l'élément en repli sur toute ambiguïté. Le champ teams est ici une
+        heuristique fondée sur le lieu (le corps n'est jamais lu ; voir
+        refine_teams pour la vérification complète).
+        """
+        jet = f"[Start] >= '{fmt_jet(start)}' AND [Start] <= '{fmt_jet(end)}'"
+        masters, singles, masters_by_id = self._calendar_rows(folder, jet)
+        results = []
+        for item, occ in self._sweep_occurrences(folder, jet, max_items):
+            subject_key = norm(occ["subject"])
+            row = singles.get((subject_key, _minute(occ["start"])))
+            if row is None:
+                candidates = masters.get(subject_key)
+                if candidates and len(candidates) == 1:
+                    row = candidates[0]
+            if row is None:
+                # Sujet ambigu (plusieurs séries homonymes actives) ou
+                # occurrence renommée : l'EntryID de l'occurrence est celui
+                # de sa série — une seule lecture suffit à retrouver la
+                # bonne ligne, sans risque de confusion entre homonymes.
+                entry_id = _safe(lambda: item.EntryID, "") or ""
+                row = masters_by_id.get(entry_id)
+                if row is None:
+                    row = {
+                        "entry_id": entry_id,
+                        "organizer": _safe(lambda: item.Organizer, "") or "",
+                        "all_day": bool(_safe(lambda: item.AllDayEvent, False)),
+                        "recurring": bool(_safe(lambda: item.IsRecurring, False)),
+                    }
+            location = occ["location"] or ""
+            results.append({
+                "entry_id": row["entry_id"],
+                "subject": occ["subject"] or "(sans objet)",
+                "start": occ["start"],
+                "end": occ["end"],
+                "location": location,
+                "organizer": row["organizer"],
+                "all_day": row["all_day"],
+                "recurring": row["recurring"],
+                "teams": bool(TEAMS_RE.search(location)),
+            })
+        return results
+
+    def _fast_rows(self, restricted, columns, max_items, extra=()):
+        """Itère (item COM, dict {colonne: valeur}) sur une collection
+        restreinte : colonnes mises en cache (SetColumns) et dispids résolus
+        une seule fois — chaque GetNext renvoie un proxy neuf dont le cache
+        de noms est vide, d'où un aller-retour COM évité par lecture.
+        Les propriétés `extra` (non cacheables, ex. EntryID) sont lues en
+        plus — dans ce cas le cache est désactivé pour toute la passe, car
+        avec SetColumns actif les propriétés hors colonnes reviennent
+        vides."""
+        if not extra:
+            separators = [_list_separator(), ";", ","]
+            for separator in dict.fromkeys(separators):
+                try:
+                    restricted.SetColumns(separator.join(columns))
+                    break
+                except pythoncom.com_error:
+                    continue
+        item = restricted.GetFirst()
+        if item is None:
+            return
+        names = tuple(columns) + tuple(extra)
+        try:
+            dispids = {name: item._oleobj_.GetIDsOfNames(0, name)
+                       for name in names}
+        except pythoncom.com_error:
+            dispids = None
+        get = pythoncom.DISPATCH_PROPERTYGET
+        count = 0
+        while item is not None and count < max_items:
+            row = {}
+            try:
+                if dispids is None:
+                    raise TypeError
+                ob = item._oleobj_
+                for name in names:
+                    row[name] = ob.Invoke(dispids[name], 0, get, True)
+            except (pythoncom.com_error, TypeError):
+                for name in names:
+                    row[name] = _safe(lambda: getattr(item, name))
+            yield item, row
+            count += 1
+            item = restricted.GetNext()
+
+    def _calendar_rows(self, folder, jet):
+        """Séries récurrentes (toutes) et éléments simples de la fenêtre,
+        avec leurs vrais EntryID : dicts indexés par sujet normalisé, plus
+        un index des séries par EntryID pour lever les homonymies."""
+        masters, singles, masters_by_id = {}, {}, {}
+        recurring = folder.Items.Restrict("[IsRecurring] = True")
+        for _item, values in self._fast_rows(
+                recurring, ("Subject", "Organizer", "AllDayEvent"),
+                2000, extra=("EntryID",)):
+            row = {
+                "entry_id": values["EntryID"] or "",
+                "organizer": values["Organizer"] or "",
+                "all_day": bool(values["AllDayEvent"]),
+                "recurring": True,
+            }
+            masters.setdefault(norm(values["Subject"] or ""), []).append(row)
+            if row["entry_id"]:
+                masters_by_id[row["entry_id"]] = row
+        # Éléments stockés de la fenêtre (sans développer les récurrences) :
+        # les simples, plus les débuts de série qu'on ignore ici.
+        stored = folder.Items.Restrict(jet)
+        for _item, values in self._fast_rows(
+                stored, ("Subject", "Organizer", "AllDayEvent", "Start",
+                         "IsRecurring"), 2000, extra=("EntryID",)):
+            if values["IsRecurring"]:
+                continue
+            row = {
+                "entry_id": values["EntryID"] or "",
+                "organizer": values["Organizer"] or "",
+                "all_day": bool(values["AllDayEvent"]),
+                "recurring": False,
+            }
+            key = (norm(values["Subject"] or ""),
+                   _minute(to_datetime(values["Start"])))
+            singles[key] = None if key in singles else row
+        return masters, singles, masters_by_id
+
+    def _sweep_occurrences(self, folder, jet, max_items):
+        """Itère (item COM, dict des 4 colonnes) sur les occurrences de la
+        plage, récurrences développées."""
         items = folder.Items
         items.Sort("[Start]")
         items.IncludeRecurrences = True
-        jet = f"[Start] >= '{fmt_jet(start)}' AND [Start] <= '{fmt_jet(end)}'"
         restricted = items.Restrict(jet)
-        results = []
-        for item in _iter_items(restricted, max_items):
-            results.append(item)
-        return results
+        for item, values in self._fast_rows(
+                restricted, CALENDAR_SWEEP_COLUMNS, max_items):
+            yield item, {
+                "start": to_datetime(values["Start"]),
+                "end": to_datetime(values["End"]),
+                "subject": values["Subject"] or "",
+                "location": values["Location"] or "",
+            }
+
+    def refine_teams(self, appointments):
+        """Complète la détection Teams en lisant le corps des éléments dont
+        le lieu n'a pas suffi à décider (une seule lecture par EntryID)."""
+        cache = {}
+        for appointment in appointments:
+            if appointment["teams"] or not appointment["entry_id"]:
+                continue
+            entry_id = appointment["entry_id"]
+            if entry_id not in cache:
+                try:
+                    cache[entry_id] = is_teams(self.get_item(entry_id))
+                except OutlookError:
+                    cache[entry_id] = False
+            appointment["teams"] = cache[entry_id]
 
 
 # --- Fonctions utilitaires sur les éléments ---
@@ -461,8 +629,16 @@ def mail_to_dict(item, with_body=False, html=False):
     return data
 
 
-def meeting_to_dict(item):
+def meeting_to_dict(item, check_body=False):
+    """Dict d'une invitation. Par défaut la détection Teams se fonde sur le
+    lieu seulement (lire le corps de chaque élément est la lecture COM la
+    plus coûteuse) ; check_body=True complète via le corps si le lieu n'a
+    pas suffi à décider."""
     appointment = associated_appointment(item)
+    location = (_safe(lambda: appointment.Location, "") if appointment else "") or ""
+    teams = bool(TEAMS_RE.search(location))
+    if not teams and check_body:
+        teams = is_teams(item, appointment)
     klass = _safe(lambda: item.Class)
     return {
         "entry_id": _safe(lambda: item.EntryID, ""),
@@ -472,8 +648,8 @@ def meeting_to_dict(item):
         "received": to_datetime(_safe(lambda: item.ReceivedTime)),
         "start": to_datetime(_safe(lambda: appointment.Start) if appointment else None),
         "end": to_datetime(_safe(lambda: appointment.End) if appointment else None),
-        "location": (_safe(lambda: appointment.Location, "") if appointment else "") or "",
-        "teams": is_teams(item, appointment),
+        "location": location,
+        "teams": teams,
     }
 
 
@@ -502,20 +678,6 @@ def contact_to_dict(item):
         "emails": emails,
         "phone": _safe(lambda: item.BusinessTelephoneNumber, "") or "",
         "mobile": _safe(lambda: item.MobileTelephoneNumber, "") or "",
-    }
-
-
-def appointment_to_dict(item):
-    return {
-        "entry_id": _safe(lambda: item.EntryID, ""),
-        "subject": _safe(lambda: item.Subject, "") or "(sans objet)",
-        "start": to_datetime(_safe(lambda: item.Start)),
-        "end": to_datetime(_safe(lambda: item.End)),
-        "location": _safe(lambda: item.Location, "") or "",
-        "organizer": _safe(lambda: item.Organizer, "") or "",
-        "all_day": bool(_safe(lambda: item.AllDayEvent, False)),
-        "recurring": bool(_safe(lambda: item.IsRecurring, False)),
-        "teams": is_teams(item),
     }
 
 

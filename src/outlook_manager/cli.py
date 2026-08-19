@@ -16,7 +16,6 @@ from .outlook import (
     MEETING_KINDS,
     OutlookError,
     OutlookSession,
-    appointment_to_dict,
     associated_appointment,
     build_mail_filter,
     contact_to_dict,
@@ -552,6 +551,10 @@ def calendar_list(date_from, date_to, teams, store_name, as_json):
     """Liste les rendez-vous dans une plage de dates (récurrences développées).
 
     Exemple : olm calendar list --from 2026-08-19 --to 2026-08-31
+
+    Sans filtre, le champ teams est une heuristique fondée sur le lieu de la
+    réunion ; avec --teams / --non-teams, le corps des éléments indécis est
+    lu pour une détection complète.
     """
     start = parse_date(date_from) if date_from else \
         dt.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
@@ -561,9 +564,9 @@ def calendar_list(date_from, date_to, teams, store_name, as_json):
         raise click.UsageError("--to doit être postérieur à --from.")
     session = OutlookSession()
     folder = session.resolve_folder("calendar", store_name)
-    appointments = [appointment_to_dict(a)
-                    for a in session.appointments_between(folder, start, end)]
+    appointments = session.appointments_between(folder, start, end)
     if teams is not None:
+        session.refine_teams(appointments)
         appointments = [a for a in appointments if a["teams"] is teams]
     if as_json:
         emit_json(appointments)

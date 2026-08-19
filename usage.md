@@ -140,6 +140,12 @@ olm calendar list --from 01/09/2026 --to 30/09/2026 --teams
 olm calendar list --store "partagée" --json
 ```
 
+> Note sur le champ `teams` : en listing simple, la détection est une
+> **heuristique fondée sur le lieu** de la réunion (rapide, aucune lecture du
+> corps). Avec `--teams` / `--non-teams`, le corps des éléments indécis est lu
+> pour une détection complète — plus lent mais exact. Même logique pour
+> `olm invitations`.
+
 ## Transférer
 
 Par défaut, un **brouillon s'ouvre dans Outlook** pour relecture ; ajoutez
