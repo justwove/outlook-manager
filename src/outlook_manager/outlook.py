@@ -66,7 +66,9 @@ DASL_BODY = "urn:schemas:httpmail:textdescription"
 DASL_FROM_NAME = "urn:schemas:httpmail:fromname"
 DASL_FROM_EMAIL = "urn:schemas:httpmail:fromemail"
 DASL_RECEIVED = "urn:schemas:httpmail:datereceived"
+DASL_HAS_ATTACHMENT = "urn:schemas:httpmail:hasattachment"
 DASL_MESSAGE_CLASS = "http://schemas.microsoft.com/mapi/proptag/0x001A001F"
+PR_ATTACHMENT_HIDDEN = "http://schemas.microsoft.com/mapi/proptag/0x7FFE000B"
 
 
 def norm(text: str) -> str:
@@ -114,9 +116,11 @@ def _dasl_escape(value: str) -> str:
 
 
 def build_mail_filter(query=None, subject_only=False, sender=None,
-                      since=None, until=None) -> str:
+                      since=None, until=None, has_attachments=False) -> str:
     """Construit un filtre DASL (@SQL=...) pour Items.Restrict."""
     clauses = []
+    if has_attachments:
+        clauses.append(f'"{DASL_HAS_ATTACHMENT}" = 1')
     if query:
         q = _dasl_escape(query)
         if subject_only:
@@ -339,10 +343,24 @@ def item_type(item):
 
 
 def attachment_names(item):
+    """Noms des pièces jointes visibles (ignore les images incrustées, par
+    exemple celles des signatures, marquées « cachées » par Outlook)."""
+    names = []
     try:
-        return [a.FileName for a in item.Attachments]
+        for attachment in item.Attachments:
+            hidden = _safe(
+                lambda: attachment.PropertyAccessor.GetProperty(PR_ATTACHMENT_HIDDEN),
+                False,
+            )
+            if hidden:
+                continue
+            name = _safe(lambda: attachment.FileName) or \
+                _safe(lambda: attachment.DisplayName)
+            if name:
+                names.append(name)
     except (pythoncom.com_error, AttributeError):
-        return []
+        pass
+    return names
 
 
 def is_teams(*items):

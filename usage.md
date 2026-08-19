@@ -64,6 +64,18 @@ olm mail search --sender "jean.dupont@exemple.com" --folder sent
 olm mail search "devis" --until 31/07/2026 --limit 100 --json
 ```
 
+### Recherche par pièces jointes
+
+```powershell
+olm mail search --has-attachments --since 2026-08-01   # mails avec PJ
+olm mail search --attachment-name .pdf                 # PJ dont le nom contient « .pdf »
+olm mail search "devis" --attachment-name devis        # texte + nom de PJ
+```
+
+Les noms des pièces jointes sont affichés dans les résultats (ligne `pj : ...`,
+champ `attachments` en JSON). Les images incrustées dans le corps du mail
+(signatures, logos) ne comptent pas comme pièces jointes.
+
 Notes :
 - la recherche porte sur **un dossier** (par défaut la boîte de réception,
   changez avec `--folder`) ;

@@ -21,6 +21,7 @@ from .outlook import (
     build_mail_filter,
     forward_item,
     mail_to_dict,
+    norm,
 )
 
 DATE_FORMATS = ("%Y-%m-%d %H:%M", "%Y-%m-%d", "%d/%m/%Y %H:%M", "%d/%m/%Y")
@@ -88,6 +89,10 @@ def print_mail_line(index, mail):
     sender = (mail["sender"] or mail["sender_email"])[:28]
     click.echo(f"{index:>3}. {flag} {fmt_dt(mail['received'])}  "
                f"{sender:<28}  {mail['subject']}{attachments}")
+    if mail["attachments"]:
+        shown = ", ".join(mail["attachments"][:3])
+        more = f" (+{len(mail['attachments']) - 3})" if len(mail["attachments"]) > 3 else ""
+        click.echo(f"        pj : {shown}{more}")
     click.echo(f"        id {mail['entry_id']}")
 
 
@@ -269,14 +274,19 @@ def mail_read(entry_id, as_html, attachments_dir, as_json):
               help="Filtrer par expéditeur (nom ou adresse).")
 @click.option("--since", metavar="DATE", help="Mails reçus depuis cette date.")
 @click.option("--until", metavar="DATE", help="Mails reçus jusqu'à cette date.")
+@click.option("--has-attachments", is_flag=True,
+              help="Seulement les mails avec pièce(s) jointe(s).")
+@click.option("--attachment-name", metavar="TEXTE",
+              help="Filtrer sur le nom des pièces jointes "
+                   "(implique --has-attachments).")
 @click.option("--folder", default="inbox", show_default=True,
               help="Dossier dans lequel chercher.")
 @click.option("--limit", type=int, default=50, show_default=True)
 @store_option
 @json_option
 @com_guard
-def mail_search(query, subject_only, sender, since, until, folder,
-                limit, store_name, as_json):
+def mail_search(query, subject_only, sender, since, until, has_attachments,
+                attachment_name, folder, limit, store_name, as_json):
     """Recherche des mails (objet + corps + expéditeur, ou titre seul avec -s).
 
     Exemples :
@@ -284,10 +294,17 @@ def mail_search(query, subject_only, sender, since, until, folder,
         olm mail search "facture"
 
         olm mail search "réunion budget" --subject-only --since 2026-08-01
+
+        olm mail search --attachment-name .pdf --since 2026-08-01
     """
-    if not query and not sender and not since and not until:
-        raise click.UsageError("Indiquez un texte à chercher ou au moins un filtre "
-                               "(--sender, --since, --until).")
+    if attachment_name:
+        has_attachments = True
+    if not query and not sender and not since and not until \
+            and not has_attachments:
+        raise click.UsageError(
+            "Indiquez un texte à chercher ou au moins un filtre "
+            "(--sender, --since, --until, --has-attachments, --attachment-name)."
+        )
     session = OutlookSession()
     target = session.resolve_folder(folder, store_name)
     dasl = build_mail_filter(
@@ -296,8 +313,21 @@ def mail_search(query, subject_only, sender, since, until, folder,
         sender=sender,
         since=parse_date(since) if since else None,
         until=parse_date(until, end_of_day=True) if until else None,
+        has_attachments=has_attachments,
     )
-    mails = [mail_to_dict(m) for m in session.search_mails(target, dasl, limit)]
+    needle = norm(attachment_name) if attachment_name else None
+    mails = []
+    for item in session.search_mails(target, dasl, None):
+        data = mail_to_dict(item)
+        # Le filtre DASL inclut les pièces jointes cachées (images de
+        # signature) : on confirme côté Python sur les pièces visibles.
+        if has_attachments and not data["attachments"]:
+            continue
+        if needle and not any(needle in norm(n) for n in data["attachments"]):
+            continue
+        mails.append(data)
+        if limit and len(mails) >= limit:
+            break
     if as_json:
         emit_json(mails)
         return
