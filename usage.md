@@ -146,6 +146,28 @@ olm calendar list --store "partagée" --json
 > pour une détection complète — plus lent mais exact. Même logique pour
 > `olm invitations`.
 
+### Cache local (--cache)
+
+Sur de grandes plages, l'interrogation d'Outlook prend plusieurs secondes.
+`olm calendar list` et `olm invitations` utilisent donc un cache local : si un
+résultat pour la **même requête** (mêmes dates, boîte et filtre) date de moins
+de **5 minutes** (défaut), il est réutilisé sans interroger Outlook — l'appel
+devient quasi instantané.
+
+```powershell
+olm calendar list --from 2026-08-01 --to 2027-02-01   # cache 300 s par défaut
+olm calendar list --cache 0                            # force l'interrogation
+olm invitations --limit 100 --cache 3600               # cache d'une heure
+```
+
+- Pour changer le défaut globalement : définissez la variable d'environnement
+  `OLM_CACHE_TTL` (en secondes, `0` pour désactiver partout) ; l'option
+  `--cache` reste prioritaire sur la variable.
+- Contrepartie : les données peuvent dater de SECONDES au plus (un rendez-vous
+  créé entre-temps n'apparaît pas avant l'expiration).
+- Le cache est propre à votre session Windows
+  (`%LOCALAPPDATA%\outlook-manager\cache`) et se purge tout seul.
+
 ## Transférer
 
 Par défaut, un **brouillon s'ouvre dans Outlook** pour relecture ; ajoutez

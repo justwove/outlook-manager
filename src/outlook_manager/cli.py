@@ -11,7 +11,7 @@ import sys
 import click
 import pythoncom
 
-from . import __version__
+from . import __version__, cache
 from .outlook import (
     MEETING_KINDS,
     OutlookError,
@@ -49,6 +49,14 @@ def com_guard(fn):
 def json_option(fn):
     return click.option("--json", "as_json", is_flag=True,
                         help="Sortie au format JSON.")(fn)
+
+
+def cache_option(fn):
+    return click.option(
+        "--cache", "cache_ttl", type=int, default=None, metavar="SECONDES",
+        help="Réutilise un résultat local plus récent que SECONDES au lieu "
+             "d'interroger Outlook (défaut : variable OLM_CACHE_TTL, sinon "
+             "300 ; 0 force l'interrogation).")(fn)
 
 
 def store_option(fn):
@@ -508,17 +516,24 @@ def contacts_resolve(name, as_json):
               help="Ne garder que les invitations Teams, ou que les autres.")
 @click.option("--limit", type=int, default=50, show_default=True)
 @store_option
+@cache_option
 @json_option
 @com_guard
-def invitations(folder, teams, limit, store_name, as_json):
+def invitations(folder, teams, limit, store_name, cache_ttl, as_json):
     """Liste les invitations de réunion (demandes, annulations, réponses).
 
     Par défaut toutes les invitations de la boîte de réception ; utilisez
     --teams ou --non-teams pour filtrer.
     """
-    session = OutlookSession()
-    target = session.resolve_folder(folder, store_name)
-    results = session.list_invitations(target, teams, limit)
+    ttl = cache_ttl if cache_ttl is not None else cache.default_ttl()
+    key = ("invitations", store_name or "", folder, teams, limit)
+    results = cache.get(key, ttl, ("received", "start", "end"))
+    if results is None:
+        session = OutlookSession()
+        target = session.resolve_folder(folder, store_name)
+        results = session.list_invitations(target, teams, limit)
+        if ttl > 0:
+            cache.put(key, results, ("received", "start", "end"))
     if as_json:
         emit_json(results)
         return
@@ -545,9 +560,10 @@ def calendar():
 @click.option("--teams/--non-teams", "teams", default=None,
               help="Ne garder que les réunions Teams, ou que les autres.")
 @store_option
+@cache_option
 @json_option
 @com_guard
-def calendar_list(date_from, date_to, teams, store_name, as_json):
+def calendar_list(date_from, date_to, teams, store_name, cache_ttl, as_json):
     """Liste les rendez-vous dans une plage de dates (récurrences développées).
 
     Exemple : olm calendar list --from 2026-08-19 --to 2026-08-31
@@ -562,12 +578,19 @@ def calendar_list(date_from, date_to, teams, store_name, as_json):
         start + dt.timedelta(days=7, hours=23, minutes=59)
     if end <= start:
         raise click.UsageError("--to doit être postérieur à --from.")
-    session = OutlookSession()
-    folder = session.resolve_folder("calendar", store_name)
-    appointments = session.appointments_between(folder, start, end)
-    if teams is not None:
-        session.refine_teams(appointments)
-        appointments = [a for a in appointments if a["teams"] is teams]
+    ttl = cache_ttl if cache_ttl is not None else cache.default_ttl()
+    key = ("calendar", store_name or "", start.isoformat(), end.isoformat(),
+           teams)
+    appointments = cache.get(key, ttl, ("start", "end"))
+    if appointments is None:
+        session = OutlookSession()
+        folder = session.resolve_folder("calendar", store_name)
+        appointments = session.appointments_between(folder, start, end)
+        if teams is not None:
+            session.refine_teams(appointments)
+            appointments = [a for a in appointments if a["teams"] is teams]
+        if ttl > 0:
+            cache.put(key, appointments, ("start", "end"))
     if as_json:
         emit_json(appointments)
         return
