@@ -1163,6 +1163,27 @@ class OwaSession:
             labels[0] = info.get("DisplayName") or labels[0]
         return {"id": parent, "name": "/".join(label or "?" for label in labels)}
 
+    def create_folder(self, name: str, parent_id: str = "msgfolderroot") -> dict:
+        """Crée le sous-dossier `name` dans `parent_id` -> {"id", "name", "created"}.
+
+        `name` est pris tel quel : il peut contenir « / ». Si un dossier du même
+        nom existe déjà (casse et accents ignorés), il est renvoyé sans rien
+        créer : relancer la commande est donc sans risque."""
+        name = re.sub(r"\s+", " ", name or "").strip()
+        if not name:
+            raise OwaError("Nom de dossier vide.")
+        if len(name) > 255:
+            raise OwaError("Nom de dossier trop long (255 caractères au plus).")
+        for child in self._children(parent_id):
+            if norm(child.get("DisplayName") or "") == norm(name):
+                return {"id": child["Id"], "name": child.get("DisplayName") or name, "created": False}
+        made = self.request("POST", f"/me/mailfolders/{quote(parent_id, safe='')}/childfolders",
+                            body={"DisplayName": name}) or {}
+        if not made.get("Id"):
+            raise OwaError(f"OWA n'a pas confirmé la création du dossier « {name} ».")
+        self._children_cache.pop(parent_id, None)
+        return {"id": made["Id"], "name": made.get("DisplayName") or name, "created": True}
+
     def resolve_folder(self, path=None, default="inbox") -> str:
         """Alias ou chemin « A/B/C » -> identifiant (ou nom bien connu) de dossier."""
         return self.find_folder(path, default)["id"]

@@ -174,6 +174,56 @@ def folders(path, store_name, depth, as_json):
     walk(tree)
 
 
+@cli.command("mkdir")
+@click.argument("names", nargs=-1, required=True)
+@click.option("--in", "parent", metavar="DOSSIER", default=None,
+              help="Dossier parent (alias ou chemin). Par défaut : la racine de la boîte.")
+@click.option("--dry-run", is_flag=True, help="Vérifie le dossier parent sans rien créer.")
+@store_option
+@json_option
+@owa_guard
+def mkdir(names, parent, dry_run, store_name, as_json):
+    """Crée un ou plusieurs dossiers.
+
+    Chaque NOM est pris tel quel, « / » compris : le dossier parent se donne
+    avec --in, pas dans le nom. Un dossier qui existe déjà est laissé en place.
+
+    Exemples :
+
+        olm mkdir "Projets 2026"
+
+        olm mkdir "2026/03 Client - Audit" "2026/04 Client - Rejeu" --in "Projets 2026"
+    """
+    results, failed = [], 0
+    with session_for(store_name) as session:
+        target = session.find_folder(parent, with_name=True) if parent else {"id": "msgfolderroot", "name": ""}
+        for name in names:
+            row = {"name": name, "parent": target["name"], "created": False}
+            if not dry_run:
+                # un nom en échec n'empêche pas de créer les autres
+                try:
+                    row.update(session.create_folder(name, target["id"]))
+                except OwaError as exc:
+                    row["error"] = str(exc)
+                    failed += 1
+            results.append(row)
+    if as_json:
+        emit_json(results)
+    else:
+        where = f"« {target['name']} »" if target["name"] else "la racine"
+        for row in results:
+            if dry_run:
+                click.echo(f"Serait créé dans {where} : « {row['name']} »")
+            elif "error" in row:
+                click.echo(f"Non créé « {row['name']} » : {row['error']}", err=True)
+            elif row["created"]:
+                click.echo(f"Créé dans {where} : « {row['name']} »")
+            else:
+                click.echo(f"Existe déjà dans {where} : « {row['name']} »")
+    if failed:
+        raise click.exceptions.Exit(1)
+
+
 # --- Mails ---
 
 

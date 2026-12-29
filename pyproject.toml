@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "outlook-manager"
-version = "0.5.0"
+version = "0.6.0"
 description = "CLI pour piloter Outlook : COM sous Windows, Outlook sur le web (OWA) sous Linux"
 readme = "README.md"
 requires-python = ">=3.9"

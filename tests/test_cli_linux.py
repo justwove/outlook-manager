@@ -62,6 +62,12 @@ class StubSession:
             data["attachment_errors"] = ["lien.url : pas de contenu"]
         return data, (["/tmp/x/devis.pdf"] if attachments_dir else [])
 
+    def create_folder(self, name, parent_id="msgfolderroot"):
+        StubSession.calls.append(("mkdir", name, parent_id))
+        if name == "Interdit":
+            raise owa.OwaError("OWA a répondu 400")
+        return {"id": "ID-N", "name": name, "created": name != "Déjà là"}
+
     def move_mail(self, entry_id, destination):
         StubSession.calls.append(("move", entry_id, destination))
         if entry_id in StubSession.move_errors:
@@ -133,6 +139,25 @@ class CliTests(unittest.TestCase):
         self.assertEqual(len(data["attachment_errors"]), 1)
         self.assertIn("non enregistrée", result.output)
         self.assertNotIn("attachment_errors", json.loads(self.run_cli("mail", "read", "ID1", "--json").output))
+
+    def test_mkdir_at_root_and_in_parent(self):
+        result = self.run_cli("mkdir", "A/B", "Déjà là")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("Créé dans la racine : « A/B »", result.output)
+        self.assertIn("Existe déjà dans la racine : « Déjà là »", result.output)
+        self.run_cli("mkdir", "C", "--in", "projets 2025")
+        self.assertEqual([c for c in StubSession.calls if c[0] == "mkdir"],
+                         [("mkdir", "A/B", "msgfolderroot"), ("mkdir", "Déjà là", "msgfolderroot"),
+                          ("mkdir", "C", "ID-DEST")])
+
+    def test_mkdir_dry_run_and_failure(self):
+        result = self.run_cli("mkdir", "X", "--dry-run")
+        self.assertIn("Serait créé", result.output)
+        self.assertFalse([c for c in StubSession.calls if c[0] == "mkdir"])
+        result = self.run_cli("mkdir", "Interdit", "Ok")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("Créé dans la racine : « Ok »", result.output)
+        self.assertEqual(self.run_cli("mkdir", "X", "--in", "Inconnu").exit_code, 1)
 
     def test_move_reports_real_folder_name(self):
         result = self.run_cli("mail", "move", "A", "B", "--to", "projets 2025")

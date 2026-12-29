@@ -460,3 +460,34 @@ class LockTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CreateFolderTests(unittest.TestCase):
+    def test_creates_under_parent_with_name_as_is(self):
+        s = FakeSession([("/me/mailfolders/ID-P/childfolders", lambda params: {"value": []} if params else
+                          {"Id": "ID-NEW", "DisplayName": "2026/03 Client - Audit"})])
+        got = s.create_folder("  2026/03  Client - Audit ", "ID-P")
+        self.assertEqual(got, {"id": "ID-NEW", "name": "2026/03 Client - Audit", "created": True})
+        method, path, _, body, _ = s.calls[-1]
+        self.assertEqual((method, body), ("POST", {"DisplayName": "2026/03 Client - Audit"}))
+        self.assertTrue(path.endswith("/me/mailfolders/ID-P/childfolders"))
+
+    def test_existing_folder_is_returned_without_post(self):
+        s = FakeSession([("/me/mailfolders/msgfolderroot/childfolders",
+                          {"value": [{"Id": "ID-X", "DisplayName": "Équipe 🙂"}]})])
+        got = s.create_folder("équipe 🙂")
+        self.assertEqual(got, {"id": "ID-X", "name": "Équipe 🙂", "created": False})
+        self.assertEqual([c[0] for c in s.calls], ["GET"])
+
+    def test_rejects_empty_and_too_long_names(self):
+        s = FakeSession([])
+        for bad in ("", "   ", "x" * 256):
+            with self.assertRaises(owa.OwaError):
+                s.create_folder(bad)
+        self.assertEqual(s.calls, [])
+
+    def test_unconfirmed_creation_is_an_error(self):
+        s = FakeSession([("/me/mailfolders/msgfolderroot/childfolders",
+                          lambda params: {"value": []} if params else None)])
+        with self.assertRaises(owa.OwaError):
+            s.create_folder("Nouveau")

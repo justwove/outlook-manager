@@ -218,6 +218,7 @@ ces différences :
 | Recherche mail | recherche KQL d'OWA dans un seul dossier, comme sous COM ; `--since` / `--until` respectent l'heure locale |
 | `mail read` | corps converti du HTML en texte, liens conservés entre chevrons ; `--save-attachments` n'enregistre que les pièces visibles (pas les images de signature), sans jamais écraser un fichier ; une pièce illisible est signalée sans empêcher la lecture |
 | `mail move` | **Linux seulement** : `olm mail move ID… --to DOSSIER [--dry-run]` ; ne supprime rien, le dossier doit exister ; un identifiant en échec n'empêche pas de déplacer les autres (code de retour 1) |
+| `mkdir` | **Linux seulement** : `olm mkdir NOM… [--in DOSSIER] [--dry-run]` ; chaque nom est pris tel quel (« / » compris), le parent se donne avec `--in` ; un dossier qui existe déjà est laissé en place |
 | `mail forward` | `--to` accepte une adresse ou un nom résolu dans l'annuaire ; sans `--send` : brouillon enregistré dans Brouillons et ouvert dans le navigateur |
 | `calendar forward` | `--send` obligatoire |
 | `contacts search --gal` | annuaire + correspondants fréquents (`gal` : `annuaire` ou `contacts fréquents`) |
