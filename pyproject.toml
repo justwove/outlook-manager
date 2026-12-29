@@ -4,17 +4,18 @@ build-backend = "hatchling.build"
 
 [project]
 name = "outlook-manager"
-version = "0.4.0"
-description = "CLI pour piloter Outlook classique sous Windows via COM (Outlook Object Model)"
+version = "0.5.0"
+description = "CLI pour piloter Outlook : COM sous Windows, Outlook sur le web (OWA) sous Linux"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
     "click>=8.1",
     "pywin32>=306; sys_platform == 'win32'",
+    "playwright>=1.40; sys_platform != 'win32'",
 ]
 
 [project.scripts]
-olm = "outlook_manager.cli:main"
+olm = "outlook_manager.entry:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/outlook_manager"]

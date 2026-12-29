@@ -31,7 +31,10 @@ def default_ttl():
 
 
 def _cache_dir():
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    base = os.environ.get("LOCALAPPDATA")
+    if not base:  # Linux : XDG, sinon ~/.cache
+        base = os.environ.get("XDG_CACHE_HOME") or os.path.join(
+            os.path.expanduser("~"), ".cache")
     return os.path.join(base, "outlook-manager", "cache")
 
 

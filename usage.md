@@ -201,3 +201,25 @@ olm mail read 000000001A44...
 # 3. La transférer à un collègue
 olm calendar forward 000000001A44... --to collegue@exemple.com --send
 ```
+
+---
+
+## Linux (OWA)
+
+Les commandes, options et formats de sortie sont les mêmes que ci-dessus, avec
+ces différences :
+
+| Sujet | Comportement sous Linux |
+|---|---|
+| Connexion | `olm browser login` (une fois), `olm browser start/stop/status` |
+| Boîtes | une seule : celle du compte connecté (`olm stores`) ; `--store` vérifie seulement qu'elle correspond |
+| Identifiants | identifiants immuables d'OWA (« id … », 68 caractères) : ils ne changent pas quand le mail est déplacé |
+| Dossiers | alias (`inbox`, `sent`, `drafts`, `spam`, `corbeille`, `archive`) ou chemin `A/B` ; un nom peut être abrégé s'il reste unique (« projets 2025 » pour « Projets 2025 🚀 »), et un nom qui contient lui-même « / » est reconnu ; en cas d'ambiguïté, erreur avec les candidats |
+| Recherche mail | recherche KQL d'OWA dans un seul dossier, comme sous COM ; `--since` / `--until` respectent l'heure locale |
+| `mail read` | corps converti du HTML en texte, liens conservés entre chevrons ; `--save-attachments` n'enregistre que les pièces visibles (pas les images de signature), sans jamais écraser un fichier ; une pièce illisible est signalée sans empêcher la lecture |
+| `mail move` | **Linux seulement** : `olm mail move ID… --to DOSSIER [--dry-run]` ; ne supprime rien, le dossier doit exister ; un identifiant en échec n'empêche pas de déplacer les autres (code de retour 1) |
+| `mail forward` | `--to` accepte une adresse ou un nom résolu dans l'annuaire ; sans `--send` : brouillon enregistré dans Brouillons et ouvert dans le navigateur |
+| `calendar forward` | `--send` obligatoire |
+| `contacts search --gal` | annuaire + correspondants fréquents (`gal` : `annuaire` ou `contacts fréquents`) |
+| Écritures | un déplacement ou un transfert n'est jamais rejoué si OWA n'a pas répondu : le message d'erreur demande de vérifier avant de relancer |
+| Variables | `OLM_CHROME`, `OLM_CHROME_ARGS`, `OLM_CDP_PORT`, `OLM_PASSWORD_STORE` (défaut `gnome-libsecret`), `OLM_API_VERSION`, `OLM_CACHE_TTL`, `OLM_LOCK_TIMEOUT` (défaut 300 s), `OLM_OPEN_DRAFT` |
