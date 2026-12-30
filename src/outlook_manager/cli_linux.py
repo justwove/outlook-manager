@@ -224,6 +224,51 @@ def mkdir(names, parent, dry_run, store_name, as_json):
         raise click.exceptions.Exit(1)
 
 
+@cli.command("rmdir")
+@click.argument("folders", nargs=-1, required=True)
+@click.option("--dry-run", is_flag=True, help="Vérifie les dossiers sans rien retirer.")
+@store_option
+@json_option
+@owa_guard
+def rmdir(folders, dry_run, store_name, as_json):
+    """Retire un ou plusieurs dossiers vides.
+
+    Un dossier qui contient encore un mail ou un sous-dossier est refusé. Le
+    dossier retiré va dans les éléments supprimés : rien n'est effacé.
+
+    Exemple :
+
+        olm rmdir "Projets 2026/2026/03 Client - Audit"
+    """
+    results, failed = [], 0
+    with session_for(store_name) as session:
+        for folder in folders:
+            row = {"folder": folder, "removed": False}
+            # un dossier en échec n'empêche pas de retirer les autres
+            try:
+                target = session.find_folder(folder, with_name=True)
+                row["folder"] = target["name"]
+                if not dry_run:
+                    session.remove_empty_folder(target["id"])
+                    row["removed"] = True
+            except OwaError as exc:
+                row["error"] = str(exc)
+                failed += 1
+            results.append(row)
+    if as_json:
+        emit_json(results)
+    else:
+        for row in results:
+            if "error" in row:
+                click.echo(f"Non retiré « {row['folder']} » : {row['error']}", err=True)
+            elif dry_run:
+                click.echo(f"Serait retiré s'il est vide : « {row['folder']} »")
+            else:
+                click.echo(f"Retiré (éléments supprimés) : « {row['folder']} »")
+    if failed:
+        raise click.exceptions.Exit(1)
+
+
 # --- Mails ---
 
 

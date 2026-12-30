@@ -1184,6 +1184,28 @@ class OwaSession:
         self._children_cache.pop(parent_id, None)
         return {"id": made["Id"], "name": made.get("DisplayName") or name, "created": True}
 
+    def remove_empty_folder(self, folder_id: str) -> dict:
+        """Met le dossier `folder_id` à la corbeille s'il est vide -> {"id", "name"}.
+
+        Refusé s'il contient un élément ou un sous-dossier, ou si c'est un
+        dossier système. Rien n'est effacé : le dossier va dans les éléments
+        supprimés, d'où il peut être ressorti."""
+        if folder_id == "msgfolderroot" or folder_id in FOLDER_ALIASES.values():
+            raise OwaError("Dossier système : il ne se retire pas.")
+        path = f"/me/mailfolders/{quote(folder_id, safe='')}"
+        info = self.get(path, {"$select": "DisplayName,TotalItemCount,ChildFolderCount"}) or {}
+        name = info.get("DisplayName") or "?"
+        items, children = info.get("TotalItemCount"), info.get("ChildFolderCount")
+        if items is None or children is None:
+            raise OwaError(f"Contenu de « {name} » illisible : dossier laissé en place.")
+        if items or children:
+            raise OwaError(f"« {name} » n'est pas vide ({items} élément(s), {children} sous-dossier(s)).")
+        moved = self.request("POST", f"{path}/move", body={"DestinationId": "deleteditems"}) or {}
+        if not moved.get("Id"):
+            raise OwaError(f"OWA n'a pas confirmé le retrait du dossier « {name} ».")
+        self._children_cache.clear()
+        return {"id": moved["Id"], "name": name}
+
     def resolve_folder(self, path=None, default="inbox") -> str:
         """Alias ou chemin « A/B/C » -> identifiant (ou nom bien connu) de dossier."""
         return self.find_folder(path, default)["id"]

@@ -491,3 +491,35 @@ class CreateFolderTests(unittest.TestCase):
                           lambda params: {"value": []} if params else None)])
         with self.assertRaises(owa.OwaError):
             s.create_folder("Nouveau")
+
+
+class RemoveEmptyFolderTests(unittest.TestCase):
+    EMPTY = {"DisplayName": "Vieux", "TotalItemCount": 0, "ChildFolderCount": 0}
+
+    def test_empty_folder_goes_to_deleted_items(self):
+        s = FakeSession([("/me/mailfolders/ID-F/move", {"Id": "ID-F2"}), ("/me/mailfolders/ID-F", self.EMPTY)])
+        self.assertEqual(s.remove_empty_folder("ID-F"), {"id": "ID-F2", "name": "Vieux"})
+        method, path, _, body, _ = s.calls[-1]
+        self.assertEqual((method, body), ("POST", {"DestinationId": "deleteditems"}))
+        self.assertTrue(path.endswith("/me/mailfolders/ID-F/move"))
+
+    def test_non_empty_or_unreadable_folder_is_refused(self):
+        for info in ({"DisplayName": "A", "TotalItemCount": 1, "ChildFolderCount": 0},
+                     {"DisplayName": "B", "TotalItemCount": 0, "ChildFolderCount": 2},
+                     {"DisplayName": "C"}):
+            s = FakeSession([("/me/mailfolders/ID-F", info)])
+            with self.assertRaises(owa.OwaError):
+                s.remove_empty_folder("ID-F")
+            self.assertEqual([c[0] for c in s.calls], ["GET"])
+
+    def test_system_folders_are_refused_without_any_call(self):
+        s = FakeSession([])
+        for system in ("msgfolderroot", "inbox", "deleteditems"):
+            with self.assertRaises(owa.OwaError):
+                s.remove_empty_folder(system)
+        self.assertEqual(s.calls, [])
+
+    def test_unconfirmed_removal_is_an_error(self):
+        s = FakeSession([("/me/mailfolders/ID-F/move", None), ("/me/mailfolders/ID-F", self.EMPTY)])
+        with self.assertRaises(owa.OwaError):
+            s.remove_empty_folder("ID-F")

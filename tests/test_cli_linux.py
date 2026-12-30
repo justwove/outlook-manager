@@ -20,6 +20,7 @@ class StubSession:
     """Remplace OwaSession : enregistre les appels, rend des valeurs fixes."""
     calls = []
     move_errors = {}
+    rmdir_error = False
 
     def __init__(self, *args, **kwargs):
         pass
@@ -68,6 +69,12 @@ class StubSession:
             raise owa.OwaError("OWA a répondu 400")
         return {"id": "ID-N", "name": name, "created": name != "Déjà là"}
 
+    def remove_empty_folder(self, folder_id):
+        StubSession.calls.append(("rmdir", folder_id))
+        if StubSession.rmdir_error:
+            raise owa.OwaError("« Projets 2025 🚀 » n'est pas vide (3 élément(s), 0 sous-dossier(s)).")
+        return {"id": folder_id, "name": "Projets 2025 🚀"}
+
     def move_mail(self, entry_id, destination):
         StubSession.calls.append(("move", entry_id, destination))
         if entry_id in StubSession.move_errors:
@@ -88,6 +95,7 @@ class CliTests(unittest.TestCase):
     def setUp(self):
         StubSession.calls = []
         StubSession.move_errors = {}
+        StubSession.rmdir_error = False
         patcher = mock.patch.object(cli_linux, "OwaSession", StubSession)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -158,6 +166,17 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 1)
         self.assertIn("Créé dans la racine : « Ok »", result.output)
         self.assertEqual(self.run_cli("mkdir", "X", "--in", "Inconnu").exit_code, 1)
+
+    def test_rmdir_removes_checks_and_reports(self):
+        result = self.run_cli("rmdir", "projets 2025", "--dry-run")
+        self.assertIn("Serait retiré s'il est vide : « Projets 2025 🚀 »", result.output)
+        self.assertFalse([c for c in StubSession.calls if c[0] == "rmdir"])
+        result = self.run_cli("rmdir", "projets 2025")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("Retiré (éléments supprimés) : « Projets 2025 🚀 »", result.output)
+        self.assertEqual([c for c in StubSession.calls if c[0] == "rmdir"], [("rmdir", "ID-DEST")])
+        StubSession.rmdir_error = True
+        self.assertEqual(self.run_cli("rmdir", "projets 2025", "Inconnu").exit_code, 1)
 
     def test_move_reports_real_folder_name(self):
         result = self.run_cli("mail", "move", "A", "B", "--to", "projets 2025")
