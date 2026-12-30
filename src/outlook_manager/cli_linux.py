@@ -1,6 +1,8 @@
 """CLI « olm » pour Linux — pilote Outlook via OWA (voir owa.py).
 
-Mêmes commandes, options et sorties que la version COM (cli.py).
+Les commandes communes avec la version COM (cli.py) ont les mêmes options et
+les mêmes sorties. S'y ajoutent, sous Linux seulement : `browser`, `mail move`,
+`mkdir`, `rmdir` et `calendar create`.
 """
 
 from __future__ import annotations
@@ -12,12 +14,14 @@ import sys
 
 import click
 
-from . import __version__, cache, owa
+from . import __version__, cache, owa, owa_browser
 from .common import (
-    cache_option, emit_json, fmt_dt, json_option, parse_date, print_appointment,
+    cache_option, emit_json, fmt_dt, json_option, norm, parse_date, parse_duration, print_appointment,
     print_contact, print_gal_entry, print_invitation, print_mail_line, store_option,
 )
-from .owa import OwaError, OwaSession, norm
+from .owa import OwaSession
+from .owa_browser import OwaError
+from .owa_mapping import SHOW_AS
 
 
 LIMIT = click.IntRange(min=1)
@@ -32,7 +36,7 @@ def owa_guard(fn):
             return fn(*args, **kwargs)
         except OwaError as exc:
             raise click.ClickException(str(exc))
-        except owa._playwright_error() as exc:
+        except owa.playwright_error() as exc:
             raise click.ClickException(f"Navigateur : {str(exc).splitlines()[0][:200]}")
 
     return wrapper
@@ -70,21 +74,21 @@ def browser():
 @owa_guard
 def browser_login():
     """Ouvre Chrome pour se connecter à OWA (une seule fois, ou après expiration)."""
-    with owa.exclusive():
-        owa.browser_stop()
-        if owa.cdp_alive():
+    with owa_browser.exclusive():
+        owa_browser.browser_stop()
+        if owa_browser.cdp_alive():
             raise click.ClickException(
-                f"Le port {owa.cdp_port()} est déjà utilisé par un autre programme.")
-        owa.stop_on_exit(True)  # Ctrl-C pendant la connexion : Chrome est refermé
-        owa.browser_start(headless=False, url=owa.OWA_URL)
+                f"Le port {owa_browser.cdp_port()} est déjà utilisé par un autre programme.")
+        owa_browser.stop_on_exit(True)  # Ctrl-C pendant la connexion : Chrome est refermé
+        owa_browser.browser_start(headless=False, url=owa.OWA_URL)
         click.echo("Chrome est ouvert : connectez-vous à Outlook (MFA compris), "
                    "puis attendez l'affichage de la boîte de réception…")
         try:
             with OwaSession(autostart=False, token_timeout=600, interactive=True) as session:
                 account = session.account()
         finally:
-            owa.browser_stop()
-            owa.stop_on_exit(False)
+            owa_browser.browser_stop()
+            owa_browser.stop_on_exit(False)
         click.echo(f"Connecté : {account}. Vérification du redémarrage sans fenêtre…")
         try:
             with OwaSession(token_timeout=90) as session:
@@ -92,7 +96,7 @@ def browser_login():
         except OwaError as exc:
             raise click.ClickException(
                 f"La session ne survit pas à un redémarrage de Chrome : {exc}")
-    click.echo(f"OK : la session est enregistrée dans le profil dédié ({owa.profile_dir()}).")
+    click.echo(f"OK : la session est enregistrée dans le profil dédié ({owa_browser.profile_dir()}).")
 
 
 @browser.command("start")
@@ -100,16 +104,16 @@ def browser_login():
 @owa_guard
 def browser_start(headed):
     """Démarre le Chrome dédié et le laisse tourner (commandes plus rapides)."""
-    with owa.exclusive():
-        started = owa.browser_start(headless=not headed,
+    with owa_browser.exclusive():
+        started = owa_browser.browser_start(headless=not headed,
                                     url=owa.OWA_URL if headed else "about:blank")
         if not started:
             # déjà lancé (éventuellement par une commande interrompue) : on le garde
-            found = owa.own_browser()
+            found = owa_browser.own_browser()
             if found:
-                owa._pid_file().write_text(f"{found[0]} manual")
+                owa_browser.adopt_browser(found[0])
     click.echo("Chrome démarré." if started else "Chrome tournait déjà.")
-    click.echo(f"Port de debug : 127.0.0.1:{owa.cdp_port()} — pensez à "
+    click.echo(f"Port de debug : 127.0.0.1:{owa_browser.cdp_port()} — pensez à "
                "« olm browser stop » quand vous avez fini.")
 
 
@@ -117,19 +121,19 @@ def browser_start(headed):
 @owa_guard
 def browser_stop():
     """Arrête le Chrome dédié (ferme le port de debug)."""
-    with owa.exclusive():
-        stopped = owa.browser_stop()
+    with owa_browser.exclusive():
+        stopped = owa_browser.browser_stop()
     click.echo("Chrome arrêté." if stopped else "Aucun Chrome lancé par olm à arrêter.")
 
 
 @browser.command("status")
 def browser_status():
     """Indique si le Chrome dédié tourne."""
-    found = owa.own_browser()
-    if found and owa.cdp_alive():
-        click.echo(f"actif (port de debug 127.0.0.1:{owa.cdp_port()})")
-    elif owa.cdp_alive():
-        click.echo(f"arrêté — mais le port {owa.cdp_port()} est occupé par un autre programme")
+    found = owa_browser.own_browser()
+    if found and owa_browser.cdp_alive():
+        click.echo(f"actif (port de debug 127.0.0.1:{owa_browser.cdp_port()})")
+    elif owa_browser.cdp_alive():
+        click.echo(f"arrêté — mais le port {owa_browser.cdp_port()} est occupé par un autre programme")
     else:
         click.echo("arrêté")
 
@@ -199,23 +203,25 @@ def mkdir(names, parent, dry_run, store_name, as_json):
         target = session.find_folder(parent, with_name=True) if parent else {"id": "msgfolderroot", "name": ""}
         for name in names:
             row = {"name": name, "parent": target["name"], "created": False}
-            if not dry_run:
-                # un nom en échec n'empêche pas de créer les autres
-                try:
+            # un nom en échec n'empêche pas de créer les autres
+            try:
+                if dry_run:
+                    row["exists"] = session.folder_exists(name, target["id"]) is not None
+                else:
                     row.update(session.create_folder(name, target["id"]))
-                except OwaError as exc:
-                    row["error"] = str(exc)
-                    failed += 1
+            except OwaError as exc:
+                row["error"] = str(exc)
+                failed += 1
             results.append(row)
     if as_json:
         emit_json(results)
     else:
         where = f"« {target['name']} »" if target["name"] else "la racine"
         for row in results:
-            if dry_run:
-                click.echo(f"Serait créé dans {where} : « {row['name']} »")
-            elif "error" in row:
+            if "error" in row:
                 click.echo(f"Non créé « {row['name']} » : {row['error']}", err=True)
+            elif dry_run and not row["exists"]:
+                click.echo(f"Serait créé dans {where} : « {row['name']} »")
             elif row["created"]:
                 click.echo(f"Créé dans {where} : « {row['name']} »")
             else:
@@ -248,7 +254,12 @@ def rmdir(folders, dry_run, store_name, as_json):
             try:
                 target = session.find_folder(folder, with_name=True)
                 row["folder"] = target["name"]
-                if not dry_run:
+                if dry_run:
+                    counts = session.folder_counts(target["id"])
+                    if counts["items"] or counts["children"]:
+                        raise OwaError(f"Non vide : {counts['items']} élément(s), "
+                                       f"{counts['children']} sous-dossier(s)")
+                else:
                     session.remove_empty_folder(target["id"])
                     row["removed"] = True
             except OwaError as exc:
@@ -511,12 +522,12 @@ def contacts_search(query, use_gal, folder, limit, store_name, as_json):
 
         olm contacts search marie --gal
     """
+    if not use_gal and norm(folder) != "contacts":  # refus avant d'ouvrir Chrome
+        raise click.ClickException("Seul le dossier Contacts principal est géré via OWA.")
     with session_for(store_name) as session:
         if use_gal:
             results = session.search_directory(query, limit)
         else:
-            if norm(folder) != "contacts":
-                raise click.ClickException("Seul le dossier Contacts principal est géré via OWA.")
             results = session.search_contacts(query, limit)
     if as_json:
         emit_json(results)
@@ -589,7 +600,7 @@ def invitations(folder, teams, limit, store_name, cache_ttl, as_json):
 
 @cli.group()
 def calendar():
-    """Lister et transférer des rendez-vous du calendrier."""
+    """Lister, créer et transférer des rendez-vous du calendrier."""
 
 
 @calendar.command("list")
@@ -654,10 +665,67 @@ def calendar_forward(entry_id, recipients, message, send, as_json):
                f"{result['action']}.")
 
 
+SHOW_AS_LABELS = {"free": "disponible", "tentative": "provisoire", "busy": "occupé",
+                  "oof": "absent", "elsewhere": "travaille ailleurs"}
+
+
+@calendar.command("create")
+@click.argument("subject")
+@click.option("--start", "start_text", required=True, metavar="DATE",
+              help="Début, avec l'heure : « AAAA-MM-JJ HH:MM » ou « JJ/MM/AAAA HH:MM ».")
+@click.option("--duration", "duration_text", metavar="DURÉE",
+              help="Durée : 90, 45m, 2h, 1h30 (défaut : 30 minutes).")
+@click.option("--end", "end_text", metavar="DATE", help="Fin, à la place de --duration.")
+@click.option("--show-as", type=click.Choice(list(SHOW_AS)), default="busy", show_default=True,
+              help="Disponibilité vue par les autres : free (disponible), tentative "
+                   "(provisoire), busy (occupé), oof (absent), elsewhere (travaille ailleurs).")
+@click.option("--body", default=None, help="Contenu du rendez-vous.")
+@click.option("--body-file", type=click.File("r", encoding="utf-8"), default=None,
+              help="Contenu lu dans un fichier (« - » : entrée standard).")
+@click.option("--html", "as_html", is_flag=True, help="Le contenu est du HTML, repris tel quel.")
+@click.option("--dry-run", is_flag=True, help="Vérifie et affiche, sans rien créer.")
+@json_option
+@owa_guard
+def calendar_create(subject, start_text, duration_text, end_text, show_as, body, body_file,
+                    as_html, dry_run, as_json):
+    """Crée un rendez-vous sans participant : rien n'est envoyé à personne.
+
+    Un rendez-vous de même objet aux mêmes heures n'est pas créé deux fois.
+
+    Exemple : olm calendar create "Rédaction du rapport" --start "2026-08-19 14:00"
+    --duration 2h --show-as free --body-file notes.txt
+    """
+    if ":" not in start_text:
+        raise click.UsageError("--start doit donner l'heure (« AAAA-MM-JJ HH:MM »).")
+    if duration_text and end_text:
+        raise click.UsageError("--duration et --end ne se combinent pas.")
+    if body is not None and body_file is not None:
+        raise click.UsageError("--body et --body-file ne se combinent pas.")
+    start = parse_date(start_text)
+    end = parse_date(end_text) if end_text else start + parse_duration(duration_text or "30")
+    if end <= start:
+        raise click.UsageError("La fin doit être postérieure au début.")
+    content = body_file.read() if body_file is not None else body
+    with OwaSession() as session:
+        event = session.create_event(subject, start, end, show_as, content, as_html, dry_run)
+    if event["created"]:
+        cache.clear()  # les listings d'agenda en cache ne contiennent pas ce rendez-vous
+    if as_json:
+        emit_json(event)
+        return
+    state = "Créé" if event["created"] else ("Existe déjà" if event["entry_id"] else "À créer")
+    same_day = event["end"].date() == event["start"].date()
+    end_shown = event["end"].strftime("%H:%M") if same_day else fmt_dt(event["end"])
+    click.echo(f"{state} : « {event['subject']} », {fmt_dt(event['start'])} → {end_shown}, "
+               f"affiché « {SHOW_AS_LABELS[event['show_as']]} ».")
+    if event["entry_id"]:
+        click.echo(f"        id {event['entry_id']}")
+
+
 def main():
     # Interruption : arrêter le Chrome lancé pour la commande, puis sortir.
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(signum, owa.emergency_exit)
+        signal.signal(signum, owa_browser.emergency_exit)
     if sys.stdout and hasattr(sys.stdout, "reconfigure"):
         try:
             sys.stdout.reconfigure(errors="replace")

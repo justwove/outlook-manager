@@ -21,28 +21,35 @@ Garanties :
 L'API REST Outlook v2.0 n'est plus documentée côté Microsoft mais OWA s'en sert
 encore : elle peut changer sans préavis (variable OLM_API_VERSION pour passer
 sur « beta »).
+
+Découpage : owa_browser.py gère le Chrome dédié et le verrou, owa_mapping.py
+convertit les objets REST en dicts (sans navigateur) ; ce module porte la
+session (jeton, appels REST depuis la page) qui s'appuie sur les deux.
 """
 
 from __future__ import annotations
 
 import base64
-import contextlib
 import datetime as dt
-import html as html_lib
 import json
 import os
 import re
-import shlex
-import shutil
-import signal
-import socket
 import subprocess
 import time
-import unicodedata
-import urllib.request
-from html.parser import HTMLParser
-from pathlib import Path
 from urllib.parse import quote, urlparse
+
+from .common import norm
+from .owa_browser import (
+    acquire_lock, browser_start, browser_stop, cdp_alive, cdp_port, OwaError, own_browser, release_lock,
+    stop_on_exit,
+)
+from .owa_mapping import (
+    addr, ATT_EXPAND, CONTACT_SELECT, contact_to_dict, event_is_teams, event_time, event_times,
+    event_to_dict, FOLDER_ALIASES, FOLDER_SELECT, html_to_text, kql_quote, loose, MAIL_SELECT,
+    mail_to_dict, MEETING_KINDS, parse_utc, person_to_dict, safe_filename, search_param, short_path,
+    SHOW_AS, to_utc_param, write_unique,
+)
+
 
 OWA_URL = "https://outlook.cloud.microsoft/mail/"
 OWA_HOSTS = ("outlook.cloud.microsoft", "outlook.office.com", "outlook.office365.com")
@@ -54,342 +61,13 @@ MAX_PAGES = 400  # garde-fou contre une pagination sans fin
 EMAIL_RE = re.compile(r"^[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+$")
 
 
-class OwaError(RuntimeError):
-    """Erreur fonctionnelle du backend OWA."""
-
-
-def _playwright_error():
+def playwright_error():
     """Classe d'erreur de Playwright (tuple vide s'il n'est pas installé)."""
     try:
         from playwright.sync_api import Error
         return Error
     except ImportError:
         return ()
-
-
-def _env_float(name: str, default: float) -> float:
-    try:
-        return float(os.environ.get(name, default))
-    except ValueError:
-        return default
-
-
-# --- Chemins ---
-
-
-def data_dir() -> Path:
-    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
-    path = Path(base) / "outlook-manager"
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return path
-
-
-def profile_dir() -> Path:
-    path = data_dir() / "chrome-profile"
-    path.mkdir(mode=0o700, exist_ok=True)
-    return path
-
-
-def _pid_file() -> Path:
-    return data_dir() / "browser.pid"
-
-
-def cdp_port() -> int:
-    try:
-        return int(os.environ.get("OLM_CDP_PORT", "9223"))
-    except ValueError:
-        return 9223
-
-
-# --- Verrou : une seule commande olm pilote le navigateur à la fois ---
-
-_lock_handle = None
-_lock_depth = 0
-
-
-def acquire_lock(timeout: float | None = None) -> None:
-    """Verrou exclusif entre processus (réentrant dans un même processus)."""
-    global _lock_handle, _lock_depth
-    if _lock_depth:
-        _lock_depth += 1
-        return
-    import fcntl
-    if timeout is None:
-        timeout = _env_float("OLM_LOCK_TIMEOUT", 300)
-    handle = open(data_dir() / "olm.lock", "w")
-    deadline = time.time() + timeout
-    while True:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            break
-        except OSError:
-            if time.time() >= deadline:
-                handle.close()
-                raise OwaError("Une autre commande olm occupe le navigateur depuis trop "
-                               "longtemps (« olm browser login » en attente ?).") from None
-            time.sleep(0.2)
-    _lock_handle, _lock_depth = handle, 1
-
-
-def release_lock() -> None:
-    global _lock_handle, _lock_depth
-    if _lock_depth > 1:
-        _lock_depth -= 1
-        return
-    if _lock_handle is not None:
-        try:
-            _lock_handle.close()  # fermer le fichier libère le verrou
-        except OSError:
-            pass
-    _lock_handle, _lock_depth = None, 0
-
-
-@contextlib.contextmanager
-def exclusive(timeout: float | None = None):
-    acquire_lock(timeout)
-    try:
-        yield
-    finally:
-        release_lock()
-
-
-# --- Navigateur dédié ---
-
-
-def chrome_bin() -> str:
-    for candidate in (os.environ.get("OLM_CHROME"), "google-chrome-stable",
-                      "google-chrome", "chromium", "chromium-browser"):
-        if candidate:
-            found = shutil.which(candidate)
-            if found:
-                return found
-    raise OwaError("Chrome/Chromium est introuvable (variable OLM_CHROME pour "
-                   "indiquer le binaire).")
-
-
-def _user_agent() -> str:
-    """UA de Chrome normal : le mode headless annonce « HeadlessChrome »."""
-    version = "130.0.0.0"
-    try:
-        out = subprocess.run([chrome_bin(), "--version"], capture_output=True,
-                             text=True, timeout=10).stdout
-        match = re.search(r"(\d+)\.\d+\.\d+\.\d+", out)
-        if match:
-            version = f"{match.group(1)}.0.0.0"
-    except (OSError, subprocess.SubprocessError, OwaError):
-        pass
-    return ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-            f"(KHTML, like Gecko) Chrome/{version} Safari/537.36")
-
-
-def _ensure_prefs() -> None:
-    """« Reprendre là où on s'est arrêté » : Chrome conserve ainsi les cookies de
-    session (dont msal.cache.encryption, qui déchiffre le cache de jetons d'OWA)
-    d'un lancement à l'autre. À appeler Chrome arrêté."""
-    default = profile_dir() / "Default"
-    default.mkdir(mode=0o700, exist_ok=True)
-    path = default / "Preferences"
-    try:
-        prefs = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    except (OSError, ValueError):
-        prefs = {}
-    if not isinstance(prefs, dict):
-        prefs = {}
-    for section in ("session", "profile"):
-        if not isinstance(prefs.get(section), dict):
-            prefs[section] = {}
-    prefs["session"]["restore_on_startup"] = 1
-    prefs["profile"]["exit_type"] = "Normal"
-    prefs["profile"]["exited_cleanly"] = True
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(prefs), encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
-
-
-def cdp_alive(port: int | None = None) -> bool:
-    try:
-        with urllib.request.urlopen(
-                f"http://127.0.0.1:{port or cdp_port()}/json/version", timeout=1.5):
-            return True
-    except Exception:
-        return False
-
-
-def _running(pid: int) -> bool:
-    """Vrai si le processus tourne. Un zombie (enfant mort mais non « récolté »,
-    ce qui arrive quand olm lance puis arrête Chrome dans le même processus)
-    laisse /proc/<pid> en place : on le récolte et on ne le compte pas."""
-    try:
-        done, _ = os.waitpid(pid, os.WNOHANG)
-        if done:
-            return False
-    except ChildProcessError:
-        pass
-    try:
-        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-    except (OSError, IndexError):
-        return False
-    return state != "Z"
-
-
-def _cmdline(pid: int) -> str:
-    """Ligne de commande à plat. Chrome réécrit la sienne en une seule chaîne
-    séparée par des espaces : on ne peut pas compter sur les séparateurs NUL."""
-    try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-    except OSError:
-        return ""
-    return raw.replace(b"\0", b" ").decode(errors="replace") + " "
-
-
-def _is_own(pid: int) -> bool:
-    """Processus principal d'un Chrome lancé sur le profil dédié."""
-    text = _cmdline(pid)
-    return f"--user-data-dir={profile_dir()} " in text and " --type=" not in text
-
-
-def own_browser() -> tuple[int, str] | None:
-    """(pid, mode) du Chrome dédié en cours, sinon None. mode : « auto » (lancé
-    pour une commande, à arrêter ensuite) ou « manual » (olm browser start)."""
-    try:
-        fields = _pid_file().read_text().split()
-        pid, mode = int(fields[0]), (fields[1] if len(fields) > 1 else "manual")
-        if _is_own(pid) and _running(pid):
-            return pid, mode
-    except (OSError, ValueError, IndexError):
-        pass
-    # fichier de PID perdu : on cherche le processus par son profil
-    try:
-        for entry in Path("/proc").iterdir():
-            if entry.name.isdigit() and _is_own(int(entry.name)) and _running(int(entry.name)):
-                return int(entry.name), "manual"
-    except OSError:
-        pass
-    return None
-
-
-def browser_start(headless: bool = True, url: str = "about:blank", timeout: float = 30,
-                  mode: str = "manual") -> bool:
-    """Lance le Chrome dédié. Renvoie False s'il tournait déjà."""
-    port = cdp_port()
-    if cdp_alive(port):
-        if own_browser() is None:
-            raise OwaError(f"Le port {port} est déjà utilisé par un autre programme "
-                           "(variable OLM_CDP_PORT pour en changer).")
-        return False
-    if own_browser() is not None:
-        browser_stop()  # Chrome dédié présent mais sans port de debug : on repart propre
-    _ensure_prefs()
-    store = os.environ.get("OLM_PASSWORD_STORE", "gnome-libsecret")
-    args = [chrome_bin()]
-    if headless:
-        args += ["--headless=new", f"--user-agent={_user_agent()}"]
-    args += shlex.split(os.environ.get("OLM_CHROME_ARGS", ""))
-    args += [f"--user-data-dir={profile_dir()}", f"--password-store={store}",
-             f"--remote-debugging-port={port}", "--remote-debugging-address=127.0.0.1",
-             "--no-first-run", "--no-default-browser-check", url]
-    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, start_new_session=True)
-    _pid_file().write_text(f"{process.pid} {mode}")
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if cdp_alive(port):
-            return True
-        if process.poll() is not None:
-            _pid_file().unlink(missing_ok=True)
-            raise OwaError("Chrome s'est arrêté au démarrage (pas d'affichage "
-                           "disponible, ou profil dédié déjà utilisé ?).")
-        time.sleep(0.2)
-    browser_stop()
-    raise OwaError("Chrome n'a pas ouvert son port de debug à temps.")
-
-
-def cdp_command(method: str, timeout: float = 3) -> bool:
-    """Envoie une commande CDP sans paramètre au navigateur, par un client
-    WebSocket minimal. Pas de Playwright ici : cette fonction doit rester
-    utilisable depuis un gestionnaire de signal."""
-    try:
-        with urllib.request.urlopen(
-                f"http://127.0.0.1:{cdp_port()}/json/version", timeout=1.5) as response:
-            target = urlparse(json.load(response)["webSocketDebuggerUrl"])
-        with socket.create_connection((target.hostname, target.port), timeout=timeout) as sock:
-            key = base64.b64encode(os.urandom(16)).decode()
-            sock.sendall((f"GET {target.path} HTTP/1.1\r\nHost: {target.hostname}:{target.port}\r\n"
-                          "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                          f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
-            if b" 101 " not in sock.recv(4096).split(b"\r\n", 1)[0]:
-                return False
-            payload = json.dumps({"id": 1, "method": method}).encode()
-            mask = os.urandom(4)  # une trame cliente est toujours masquée
-            frame = bytes([0x81, 0x80 | len(payload)]) + mask + bytes(
-                byte ^ mask[i % 4] for i, byte in enumerate(payload))
-            sock.sendall(frame)
-            try:
-                sock.recv(4096)  # réponse, ou fermeture si Chrome quitte
-            except OSError:
-                pass
-        return True
-    except (OSError, ValueError, KeyError):
-        return False
-
-
-def _graceful_close(pid: int, timeout: float = 8, send: bool = True) -> None:
-    """Quitte Chrome par la commande CDP Browser.close : il enregistre sa session
-    (cookies de session inclus), ce que SIGTERM/SIGKILL n'obtiennent pas à temps.
-    send=False : la commande est déjà partie, on attend seulement la sortie."""
-    if send and not cdp_command("Browser.close"):
-        return
-    deadline = time.time() + timeout
-    while time.time() < deadline and _running(pid):
-        time.sleep(0.1)
-
-
-def browser_stop(close_sent: bool = False) -> bool:
-    """Arrête le Chrome lancé sur le profil dédié (jamais un autre)."""
-    found = own_browser()
-    if found is None:
-        _pid_file().unlink(missing_ok=True)
-        return False
-    pid = found[0]
-    _graceful_close(pid, send=not close_sent)
-    if _running(pid):
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        for _ in range(50):
-            if not _running(pid):
-                break
-            time.sleep(0.2)
-        else:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-    _pid_file().unlink(missing_ok=True)
-    return True
-
-
-# Vrai quand ce processus doit arrêter Chrome s'il est interrompu.
-_stop_on_exit = False
-
-
-def stop_on_exit(enabled: bool) -> None:
-    global _stop_on_exit
-    _stop_on_exit = enabled
-
-
-def emergency_exit(signum, frame=None) -> None:
-    """Gestionnaire de signal (SIGTERM, SIGINT, SIGHUP) : arrête le Chrome dont
-    ce processus a la charge, puis quitte sans délai. On ne lève surtout pas
-    d'exception ici : elle surgirait dans la boucle d'événements de Playwright,
-    qui tournerait ensuite à vide sans jamais rendre la main."""
-    try:
-        if _stop_on_exit:
-            browser_stop()
-    finally:
-        os._exit(128 + signum)
 
 
 # --- Scripts exécutés dans la page ---
@@ -477,295 +155,6 @@ async ({ method, url, body, prefer, binary, timeout }) => {
 """
 
 
-# --- Utilitaires ---
-
-
-def norm(text: str) -> str:
-    """Minuscules, sans accents, espaces réduits (comparaison de noms)."""
-    text = unicodedata.normalize("NFKD", text or "")
-    text = "".join(c for c in text if not unicodedata.combining(c))
-    return " ".join(text.lower().split())
-
-
-def loose(text: str) -> str:
-    """Comme norm, en ne gardant que lettres et chiffres : « Infos 🙂 » -> « infos »."""
-    return " ".join(re.sub(r"[^\w]+|_", " ", norm(text)).split())
-
-
-def parse_utc(value) -> dt.datetime | None:
-    """Date REST (UTC) -> datetime naïf en heure locale."""
-    if not value:
-        return None
-    if isinstance(value, dict):
-        value = value.get("DateTime")
-    try:
-        naive = dt.datetime.fromisoformat(str(value).rstrip("Z")[:19])
-    except ValueError:
-        return None
-    return naive.replace(tzinfo=dt.timezone.utc).astimezone().replace(tzinfo=None)
-
-
-def parse_wall(value) -> dt.datetime | None:
-    """Date REST sans conversion (événements « journée entière »)."""
-    if isinstance(value, dict):
-        value = value.get("DateTime")
-    try:
-        return dt.datetime.fromisoformat(str(value)[:19]) if value else None
-    except ValueError:
-        return None
-
-
-def to_utc_param(value: dt.datetime) -> str:
-    return value.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def kql_quote(text: str) -> str:
-    """Texte libre -> expression KQL entre guillemets (guillemets et barres
-    obliques inverses retirés : ils casseraient la requête)."""
-    return '"' + " ".join(re.sub(r'["\\]+', " ", text).split()) + '"'
-
-
-def search_param(text: str) -> str:
-    """Valeur du paramètre $search : la requête entre guillemets, échappée."""
-    return '"' + text.replace("\\", " ").replace('"', '\\"') + '"'
-
-
-def _short_path(path: str) -> str:
-    """Chemin d'API pour un message d'erreur : sans paramètres, identifiants abrégés."""
-    parts = path.split("?")[0].split("/")
-    return "/".join(p if len(p) <= 40 else p[:12] + "…" for p in parts)
-
-
-def safe_filename(name: str) -> str:
-    """Nom de pièce jointe -> nom de fichier local sans chemin ni caractère piège."""
-    name = (name or "").replace("\x00", "").replace("\\", "/").split("/")[-1].strip()
-    name = "".join(c for c in name if c.isprintable())
-    if name in ("", ".", ".."):
-        return "piece-jointe"
-    stem, ext = os.path.splitext(name)
-    return stem[:150] + ext[:20]
-
-
-def write_unique(directory: str, name: str, content: bytes) -> str:
-    """Écrit sans jamais écraser un fichier existant ; renvoie le chemin absolu."""
-    stem, ext = os.path.splitext(name)
-    for number in range(1, 1000):
-        candidate = name if number == 1 else f"{stem} ({number}){ext}"
-        target = os.path.join(directory, candidate)
-        try:
-            with open(target, "xb") as handle:
-                handle.write(content)
-            return os.path.abspath(target)
-        except FileExistsError:
-            continue
-    raise OSError(f"trop de fichiers nommés « {name} »")
-
-
-TEAMS_RE = re.compile(
-    r"teams\.microsoft\.com/l/meetup-join|teams\.live\.com/meet"
-    r"|r[ée]union\s+microsoft\s+teams|microsoft\s+teams\s+meeting", re.IGNORECASE)
-
-MEETING_KINDS = {
-    "MeetingRequest": "demande",
-    "MeetingCancelled": "annulation",
-    "MeetingDeclined": "réponse (refus)",
-    "MeetingAccepted": "réponse (acceptation)",
-    "MeetingTenativelyAccepted": "réponse (provisoire)",  # faute d'orthographe de l'API
-    "MeetingTentativelyAccepted": "réponse (provisoire)",
-}
-
-# Alias (comparés sans accents ni casse) -> nom « bien connu » de l'API.
-FOLDER_ALIASES = {
-    "inbox": "inbox", "reception": "inbox", "boite de reception": "inbox",
-    "sent": "sentitems", "envoyes": "sentitems", "elements envoyes": "sentitems",
-    "sent items": "sentitems", "drafts": "drafts", "brouillons": "drafts",
-    "deleted": "deleteditems", "corbeille": "deleteditems",
-    "elements supprimes": "deleteditems", "deleted items": "deleteditems",
-    "outbox": "outbox", "boite d'envoi": "outbox",
-    "junk": "junkemail", "spam": "junkemail", "indesirables": "junkemail",
-    "junk email": "junkemail", "courrier indesirable": "junkemail",
-    "archive": "archive", "archives": "archive",
-}
-
-MAIL_SELECT = "Id,Subject,From,ToRecipients,CcRecipients,ReceivedDateTime,IsRead,HasAttachments"
-ATT_EXPAND = "Attachments($select=Name,IsInline,Size)"
-FOLDER_SELECT = "DisplayName,ChildFolderCount,TotalItemCount,UnreadItemCount"
-CONTACT_SELECT = "DisplayName,EmailAddresses,CompanyName,JobTitle,MobilePhone1,BusinessPhones"
-
-
-class _TextExtractor(HTMLParser):
-    BLOCKS = {"p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
-              "table", "ul", "ol", "blockquote"}
-    BREAKS = {"br", "hr"}
-    HIDDEN = {"style", "script", "head", "title"}
-    MAX_LINK = 250  # au-delà : lien de suivi illisible, on ne garde que son texte
-
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.parts: list[str] = []
-        self._skip = 0
-        self._href = None
-        self._link_start = 0
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "body":
-            self._skip = 0  # un <head> jamais refermé ne doit pas masquer le corps
-        elif tag in self.HIDDEN:
-            self._skip += 1
-        elif tag in self.BLOCKS or tag in self.BREAKS:
-            self.parts.append("\n")
-        elif tag in ("td", "th"):
-            self.parts.append("\t")
-        elif tag == "a":
-            href = (dict(attrs).get("href") or "").strip()
-            keep = href.startswith(("http://", "https://")) and len(href) <= self.MAX_LINK
-            self._href = href if keep else None
-            self._link_start = len(self.parts)
-
-    def handle_endtag(self, tag):
-        if tag in self.HIDDEN:
-            self._skip = max(0, self._skip - 1)
-        elif tag in self.BLOCKS:
-            self.parts.append("\n")
-        elif tag == "a" and self._href:
-            label = "".join(self.parts[self._link_start:])
-            if not self._skip and self._href.rstrip("/") not in label:
-                self.parts.append(f" <{self._href}>")
-            self._href = None
-
-    def handle_data(self, data):
-        if not self._skip:
-            self.parts.append(data)
-
-
-def html_to_text(content: str) -> str:
-    """Corps HTML -> texte brut lisible, liens conservés entre chevrons."""
-    if not content or "<" not in content:
-        return content or ""
-    parser = _TextExtractor()
-    try:
-        parser.feed(content)
-        parser.close()
-        text = "".join(parser.parts)
-    except Exception:  # HTML trop abîmé pour le parseur
-        text = ""
-    if not text.strip():  # repli : on retire simplement les balises
-        text = html_lib.unescape(re.sub(r"(?s)<(style|script)\b.*?</\1>|<[^>]+>", " ", content))
-    text = text.replace("\xa0", " ").replace("‌", "").replace("​", "")
-    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
-    out, blank = [], 0
-    for line in lines:
-        blank = blank + 1 if not line else 0
-        if blank <= 1:
-            out.append(line)
-    return "\n".join(out).strip()
-
-
-def _addr(recipient) -> dict:
-    return (recipient or {}).get("EmailAddress") or {}
-
-
-def _names(recipients) -> str:
-    return "; ".join(r for r in (_addr(x).get("Name") or _addr(x).get("Address")
-                                 for x in recipients or []) if r)
-
-
-def visible_attachments(message: dict) -> list[str]:
-    return [a.get("Name") or "" for a in message.get("Attachments") or []
-            if not a.get("IsInline") and a.get("Name")]
-
-
-def mail_to_dict(m: dict) -> dict:
-    sender = _addr(m.get("From") or m.get("Sender"))
-    kind = str(m.get("@odata.type") or "")
-    return {
-        "entry_id": m.get("Id") or "",
-        "type": "réunion" if "EventMessage" in kind else "mail",
-        "subject": m.get("Subject") or "(sans objet)",
-        "sender": sender.get("Name") or "",
-        "sender_email": sender.get("Address") or "",
-        "to": _names(m.get("ToRecipients")),
-        "cc": _names(m.get("CcRecipients")),
-        "received": parse_utc(m.get("ReceivedDateTime")),
-        "unread": m.get("IsRead") is False,
-        "attachments": visible_attachments(m),
-    }
-
-
-def event_is_teams(event: dict) -> bool:
-    provider = str(event.get("OnlineMeetingProvider") or "")
-    url = event.get("OnlineMeetingUrl") or (event.get("OnlineMeeting") or {}).get("JoinUrl") or ""
-    location = (event.get("Location") or {}).get("DisplayName") or ""
-    return bool("teams" in provider.lower() or TEAMS_RE.search(url)
-                or TEAMS_RE.search(location)
-                or (event.get("IsOnlineMeeting") and "teams" in url.lower()))
-
-
-def _event_times(event: dict) -> tuple[dt.datetime | None, dt.datetime | None]:
-    """Début et fin en heure locale ; « journée entière » : dates non décalées."""
-    convert = parse_wall if event.get("IsAllDay") else parse_utc
-    return convert(event.get("Start")), convert(event.get("End"))
-
-
-def event_to_dict(e: dict) -> dict:
-    start, end = _event_times(e)
-    return {
-        "entry_id": e.get("Id") or "",
-        "subject": e.get("Subject") or "(sans objet)",
-        "start": start,
-        "end": end,
-        "location": (e.get("Location") or {}).get("DisplayName") or "",
-        "organizer": _addr(e.get("Organizer")).get("Name") or "",
-        "all_day": bool(e.get("IsAllDay")),
-        "recurring": e.get("Type") in ("Occurrence", "Exception", "SeriesMaster")
-                     or bool(e.get("SeriesMasterId")),
-        "teams": event_is_teams(e),
-    }
-
-
-def contact_to_dict(c: dict) -> dict:
-    emails = [a.get("Address") for a in c.get("EmailAddresses") or [] if a.get("Address")]
-    phones = c.get("BusinessPhones") or []
-    return {
-        "entry_id": c.get("Id") or "",
-        "type": "contact",
-        "name": c.get("DisplayName") or "(sans nom)",
-        "company": c.get("CompanyName") or "",
-        "job_title": c.get("JobTitle") or "",
-        "emails": emails,
-        "phone": phones[0] if phones else "",
-        "mobile": c.get("MobilePhone1") or "",
-    }
-
-
-def person_to_dict(p: dict) -> dict:
-    cls = ((p.get("PersonType") or {}).get("Class") or "")
-    sub = ((p.get("PersonType") or {}).get("Subclass") or "")
-    scored = sorted(p.get("ScoredEmailAddresses") or [],
-                    key=lambda a: -(a.get("RelevanceScore") or 0))
-    smtp = (scored[0].get("Address") if scored else "") or p.get("UserPrincipalName") or ""
-    phones = p.get("Phones") or []
-
-    def phone(kind):
-        for item in phones:
-            if kind in str(item.get("Type") or "").lower() and item.get("Number"):
-                return item["Number"]
-        return ""
-
-    return {
-        "name": p.get("DisplayName") or "(sans nom)",
-        "smtp": smtp,
-        "company": p.get("CompanyName") or "",
-        "job_title": p.get("JobTitle") or "",
-        "department": p.get("Department") or "",
-        "phone": phone("business") or (phones[0].get("Number") if phones else "") or "",
-        "mobile": phone("mobile"),
-        "type": "liste de distribution" if cls == "Group" else "personne",
-        "gal": "annuaire" if sub in ("OrganizationUser", "PublicDistributionList",
-                                      "UnifiedGroup", "DistributionList") else "contacts fréquents",
-    }
-
-
 # --- Session ---
 
 
@@ -782,7 +171,7 @@ class OwaSession:
         self._locked = True
         try:
             self._connect(autostart)
-        except _playwright_error() as exc:
+        except playwright_error() as exc:
             self.close()
             raise OwaError(f"Navigateur : {str(exc).splitlines()[0][:200]}") from exc
         except BaseException:
@@ -873,7 +262,7 @@ class OwaSession:
 
     def _open_and_capture(self) -> None:
         """Charge OWA et attend que la page ait émis une requête authentifiée."""
-        pw_error = _playwright_error()
+        pw_error = playwright_error()
         try:
             self._page.goto(OWA_URL, wait_until="domcontentloaded", timeout=60000)
         except pw_error as exc:
@@ -958,7 +347,7 @@ class OwaSession:
     def _evaluate(self, script, arg=None):
         try:
             return self._page.evaluate(script, arg)
-        except _playwright_error() as exc:
+        except playwright_error() as exc:
             raise OwaError(f"Navigateur : {str(exc).splitlines()[0][:200]}") from exc
 
     def _raw(self, method, path, body=None, prefer="", binary=False):
@@ -989,7 +378,7 @@ class OwaSession:
 
     def _wait_fresh_token(self, timeout: float = 30) -> bool:
         """Attend que la page capte un jeton différent de l'actuel."""
-        pw_error = _playwright_error()
+        pw_error = playwright_error()
         try:
             self._page.evaluate(
                 "() => { const o = window.__olm; window.__olmOld = o ? (o.auth || o.other) : null; }")
@@ -1010,12 +399,18 @@ class OwaSession:
         return False
 
     def request(self, method, path, params=None, body=None, prefer="", binary=False):
+        """Appelle l'API REST d'OWA depuis la page -> JSON décodé (None si corps vide).
+
+        Règle de rejeu (voir `_raw`) : toute méthode est rejouée si la requête n'a
+        pas été traitée (401, ou pas de jeton) ; seul GET est rejoué après une
+        coupure, un délai dépassé ou une limitation (429/503/504). Un POST sans
+        réponse n'est jamais rejoué : il a pu aboutir."""
         if params:
             path += ("&" if "?" in path else "?") + "&".join(
                 f"{k}={quote(str(v), safe='')}" for k, v in params.items() if v is not None)
         result = self._raw(method, path, body, prefer, binary)
         status = result["status"]
-        where = f"{method} {_short_path(path)}"
+        where = f"{method} {short_path(path)}"
         if status == 0:
             reason = {"timeout": "délai dépassé", "network": "connexion coupée",
                       "no-token": "pas de jeton"}.get(result.get("text"), "pas de réponse")
@@ -1163,20 +558,48 @@ class OwaSession:
             labels[0] = info.get("DisplayName") or labels[0]
         return {"id": parent, "name": "/".join(label or "?" for label in labels)}
 
+    @staticmethod
+    def _folder_name(name: str) -> str:
+        """Nom de dossier nettoyé (espaces réduits) ; refuse un nom vide ou trop long."""
+        name = re.sub(r"\s+", " ", name or "").strip()
+        if not name:
+            raise OwaError("Nom de dossier vide.")
+        if len(name) > 255:
+            raise OwaError("Nom de dossier trop long (255 caractères au plus).")
+        return name
+
+    def folder_exists(self, name: str, parent_id: str = "msgfolderroot") -> dict | None:
+        """Sous-dossier de `parent_id` portant ce nom (casse et accents ignorés)
+        -> {"id", "name"}, ou None. Lecture seule ; refuse un nom invalide."""
+        name = self._folder_name(name)
+        for child in self._children(parent_id):
+            if norm(child.get("DisplayName") or "") == norm(name):
+                return {"id": child["Id"], "name": child.get("DisplayName") or name}
+        return None
+
+    def folder_counts(self, folder_id: str) -> dict:
+        """Contenu du dossier -> {"name", "items", "children"}. Lecture seule ;
+        refuse un dossier système ou dont le contenu est illisible."""
+        if folder_id == "msgfolderroot" or folder_id in FOLDER_ALIASES.values():
+            raise OwaError("Dossier système : il ne se retire pas.")
+        info = self.get(f"/me/mailfolders/{quote(folder_id, safe='')}",
+                        {"$select": "DisplayName,TotalItemCount,ChildFolderCount"}) or {}
+        name = info.get("DisplayName") or "?"
+        items, children = info.get("TotalItemCount"), info.get("ChildFolderCount")
+        if items is None or children is None:
+            raise OwaError(f"Contenu de « {name} » illisible : dossier laissé en place.")
+        return {"name": name, "items": items, "children": children}
+
     def create_folder(self, name: str, parent_id: str = "msgfolderroot") -> dict:
         """Crée le sous-dossier `name` dans `parent_id` -> {"id", "name", "created"}.
 
         `name` est pris tel quel : il peut contenir « / ». Si un dossier du même
         nom existe déjà (casse et accents ignorés), il est renvoyé sans rien
         créer : relancer la commande est donc sans risque."""
-        name = re.sub(r"\s+", " ", name or "").strip()
-        if not name:
-            raise OwaError("Nom de dossier vide.")
-        if len(name) > 255:
-            raise OwaError("Nom de dossier trop long (255 caractères au plus).")
-        for child in self._children(parent_id):
-            if norm(child.get("DisplayName") or "") == norm(name):
-                return {"id": child["Id"], "name": child.get("DisplayName") or name, "created": False}
+        name = self._folder_name(name)
+        existing = self.folder_exists(name, parent_id)
+        if existing:
+            return dict(existing, created=False)
         made = self.request("POST", f"/me/mailfolders/{quote(parent_id, safe='')}/childfolders",
                             body={"DisplayName": name}) or {}
         if not made.get("Id"):
@@ -1190,16 +613,12 @@ class OwaSession:
         Refusé s'il contient un élément ou un sous-dossier, ou si c'est un
         dossier système. Rien n'est effacé : le dossier va dans les éléments
         supprimés, d'où il peut être ressorti."""
-        if folder_id == "msgfolderroot" or folder_id in FOLDER_ALIASES.values():
-            raise OwaError("Dossier système : il ne se retire pas.")
+        counts = self.folder_counts(folder_id)
+        name = counts["name"]
+        if counts["items"] or counts["children"]:
+            raise OwaError(f"« {name} » n'est pas vide ({counts['items']} élément(s), "
+                           f"{counts['children']} sous-dossier(s)).")
         path = f"/me/mailfolders/{quote(folder_id, safe='')}"
-        info = self.get(path, {"$select": "DisplayName,TotalItemCount,ChildFolderCount"}) or {}
-        name = info.get("DisplayName") or "?"
-        items, children = info.get("TotalItemCount"), info.get("ChildFolderCount")
-        if items is None or children is None:
-            raise OwaError(f"Contenu de « {name} » illisible : dossier laissé en place.")
-        if items or children:
-            raise OwaError(f"« {name} » n'est pas vide ({items} élément(s), {children} sous-dossier(s)).")
         moved = self.request("POST", f"{path}/move", body={"DestinationId": "deleteditems"}) or {}
         if not moved.get("Id"):
             raise OwaError(f"OWA n'a pas confirmé le retrait du dossier « {name} ».")
@@ -1379,7 +798,7 @@ class OwaSession:
         rows = self.iter_items(f"/me/mailfolders/{quote(folder_id, safe='')}/messages", params)
         for scanned, row in enumerate(rows, 1):
             event = row.get("Event") or {}
-            start, end = _event_times(event)
+            start, end = event_times(event)
             is_teams = event_is_teams(event)
             if teams is None or is_teams is teams:
                 out.append({
@@ -1387,7 +806,7 @@ class OwaSession:
                     "kind": MEETING_KINDS.get(row.get("MeetingMessageType") or "") or (
                         "demande" if "EventMessageRequest" in str(row.get("@odata.type")) else "réunion"),
                     "subject": row.get("Subject") or "(sans objet)",
-                    "organizer": _addr(row.get("From")).get("Name") or "",
+                    "organizer": addr(row.get("From")).get("Name") or "",
                     "received": parse_utc(row.get("ReceivedDateTime")),
                     "start": start,
                     "end": end,
@@ -1422,6 +841,55 @@ class OwaSession:
             "Comment": message or "",
             "ToRecipients": [{"EmailAddress": {"Address": a}} for a in addresses]})
         return {"action": "envoyé", "to": addresses, "subject": subject}
+
+    def create_event(self, subject: str, start: dt.datetime, end: dt.datetime,
+                     show_as: str = "busy", body: str | None = None, html: bool = False,
+                     dry_run: bool = False) -> dict:
+        """Crée un rendez-vous dans le calendrier -> dict + {"show_as", "created"}.
+
+        Le rendez-vous n'a aucun participant : rien n'est envoyé à personne.
+        `start` et `end` sont en heure locale. Si un rendez-vous de même objet
+        existe déjà aux mêmes heures, il est renvoyé sans rien créer : relancer
+        la commande est donc sans risque. `dry_run` fait cette vérification et
+        s'arrête là."""
+        subject = re.sub(r"\s+", " ", subject or "").strip()
+        if not subject:
+            raise OwaError("Objet du rendez-vous vide.")
+        if len(subject) > 255:
+            raise OwaError("Objet du rendez-vous trop long (255 caractères au plus).")
+        if show_as not in SHOW_AS:
+            raise OwaError(f"Disponibilité inconnue « {show_as} » (choix : {', '.join(SHOW_AS)}).")
+        if end <= start:
+            raise OwaError("La fin du rendez-vous doit être postérieure à son début.")
+        select = "Subject,Start,End,ShowAs,Location,IsAllDay,Organizer,Type"
+        same_slot = self.get_all("/me/calendarview", {
+            "startDateTime": to_utc_param(start), "endDateTime": to_utc_param(end),
+            "$top": 100, "$select": select + ",IsCancelled"}, 500)
+        for event in same_slot:
+            if (not event.get("IsCancelled") and norm(event.get("Subject") or "") == norm(subject)
+                    and event_times(event) == (start, end)):
+                return self._created_event(event, start, end, created=False)
+        if dry_run:
+            return {"entry_id": "", "subject": subject, "start": start, "end": end,
+                    "show_as": show_as, "created": False}
+        payload = {"Subject": subject, "Start": event_time(start), "End": event_time(end),
+                   "ShowAs": SHOW_AS[show_as]}
+        if body:
+            payload["Body"] = {"ContentType": "HTML" if html else "Text", "Content": body}
+        made = self.request("POST", "/me/events", {"$select": select}, body=payload) or {}
+        if not made.get("Id"):
+            raise OwaError(f"OWA n'a pas confirmé la création du rendez-vous « {subject} ».")
+        return self._created_event(made, start, end, created=True)
+
+    @staticmethod
+    def _created_event(event: dict, start: dt.datetime, end: dt.datetime, created: bool) -> dict:
+        names = {rest: name for name, rest in SHOW_AS.items()}
+        result = event_to_dict(event)
+        # heures demandées : la réponse à une création les donne dans le fuseau
+        # du rendez-vous, pas en UTC comme les lectures
+        result.update(start=start, end=end, created=created,
+                      show_as=names.get(event.get("ShowAs"), "busy"))
+        return result
 
     # -- contacts et annuaire --
 

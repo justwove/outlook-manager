@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime as dt
 import functools
-import json
 import os
 import sys
 
@@ -25,14 +24,13 @@ from .outlook import (
 )
 from .gal import search_gal
 from .common import (
-    DATE_FORMATS, cache_option, emit_json, fmt_dt, json_option, parse_date,
+    cache_option, emit_json, fmt_dt, json_option, parse_date,
     print_appointment, print_contact, print_gal_entry, print_invitation,
     print_mail_line, store_option,
 )
 
 
-
-# --- Options et aides communes ---
+# --- Erreurs COM ---
 
 
 def com_guard(fn):
@@ -48,24 +46,6 @@ def com_guard(fn):
             raise click.ClickException(f"Erreur COM Outlook : {exc}")
 
     return wrapper
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # --- Groupe principal ---
@@ -297,10 +277,6 @@ def mail_forward(entry_id, recipients, message, send, as_json):
         return
     click.echo(f"Transfert « {result['subject']} » → {', '.join(result['to'])} : "
                f"{result['action']}.")
-
-
-
-
 
 
 # --- Contacts ---

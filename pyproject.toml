@@ -4,18 +4,36 @@ build-backend = "hatchling.build"
 
 [project]
 name = "outlook-manager"
-version = "0.7.0"
+dynamic = ["version"]
 description = "CLI pour piloter Outlook : COM sous Windows, Outlook sur le web (OWA) sous Linux"
 readme = "README.md"
 requires-python = ">=3.9"
+license = { text = "MIT" }
+keywords = ["outlook", "cli", "email", "calendar", "owa"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Natural Language :: French",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Communications :: Email",
+]
 dependencies = [
     "click>=8.1",
     "pywin32>=306; sys_platform == 'win32'",
-    "playwright>=1.40; sys_platform != 'win32'",
+    "playwright>=1.40; sys_platform == 'linux'",
 ]
+
+[project.urls]
+Homepage = "https://github.com/justwove/outlook-manager"
 
 [project.scripts]
 olm = "outlook_manager.entry:main"
+
+[tool.hatch.version]
+path = "src/outlook_manager/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/outlook_manager"]

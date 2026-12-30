@@ -4,10 +4,28 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
+import unicodedata
 
 import click
 
 DATE_FORMATS = ("%Y-%m-%d %H:%M", "%Y-%m-%d", "%d/%m/%Y %H:%M", "%d/%m/%Y")
+
+# Invitation Teams : lien de réunion, ou texte standard (français ou anglais) du corps.
+TEAMS_RE = re.compile(
+    r"teams\.microsoft\.com/l/meetup-join"
+    r"|teams\.live\.com/meet"
+    r"|r[ée]union\s+microsoft\s+teams"
+    r"|microsoft\s+teams\s+meeting",
+    re.IGNORECASE,
+)
+
+
+def norm(text: str) -> str:
+    """Minuscules, sans accents, espaces réduits (comparaison de noms)."""
+    text = unicodedata.normalize("NFKD", text or "")
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return " ".join(text.lower().split())
 
 
 def json_option(fn):
@@ -43,10 +61,23 @@ def parse_date(value, end_of_day=False):
     )
 
 
+def parse_duration(value):
+    """« 90 », « 45m », « 2h », « 1h30 » -> durée (les nombres seuls sont des minutes)."""
+    text = (value or "").strip().lower().replace(" ", "")
+    match = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)(?:m|min)?)?", text)
+    minutes = int(match.group(1) or 0) * 60 + int(match.group(2) or 0) if match and text else 0
+    if minutes <= 0:
+        raise click.BadParameter(
+            f"Durée invalide « {value} » (exemples : 90, 45m, 2h, 1h30).")
+    return dt.timedelta(minutes=minutes)
+
+
 def emit_json(data):
     def default(value):
-        if isinstance(value, (dt.datetime, dt.date)):
+        if isinstance(value, dt.datetime):
             return value.isoformat(sep=" ", timespec="minutes")
+        if isinstance(value, dt.date):
+            return value.isoformat()
         return str(value)
 
     click.echo(json.dumps(data, ensure_ascii=False, indent=2, default=default))

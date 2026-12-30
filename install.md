@@ -118,9 +118,17 @@ pipx install --force .
 
 ## Limites par rapport à COM
 
+- Microsoft 365 uniquement (`outlook.cloud.microsoft`) : l'Outlook sur le web
+  d'un serveur Exchange hébergé en interne n'est pas géré.
+- Linux uniquement : le backend s'appuie sur `/proc`, `flock` et `xdg-open`.
+  macOS n'est pas pris en charge pour le moment : `olm` y refuse de démarrer.
+- `olm browser login` ouvre une fenêtre : il faut une session graphique. Les
+  autres commandes tournent sans fenêtre.
 - Une seule boîte (celle du compte connecté) : pas d'archive en ligne ni de
   dossiers publics.
 - `calendar forward` exige `--send` (pas de brouillon de rendez-vous sur OWA).
+- `calendar create` crée un rendez-vous personnel : pas de participants, pas
+  de modification ni de suppression d'un rendez-vous existant.
 - `mail forward` sans `--send` enregistre un brouillon et l'ouvre dans le
   navigateur (`OLM_OPEN_DRAFT=0` pour ne pas l'ouvrir).
 - `contacts search --gal` interroge l'API People : annuaire d'entreprise et

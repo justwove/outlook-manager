@@ -69,6 +69,14 @@ class StubSession:
             raise owa.OwaError("OWA a répondu 400")
         return {"id": "ID-N", "name": name, "created": name != "Déjà là"}
 
+    def folder_exists(self, name, parent_id="msgfolderroot"):
+        return {"id": "ID-E", "name": name} if name == "Déjà là" else None
+
+    def folder_counts(self, folder_id):
+        if StubSession.rmdir_error:
+            return {"name": "Projets 2025 🚀", "items": 3, "children": 1}
+        return {"name": "Projets 2025 🚀", "items": 0, "children": 0}
+
     def remove_empty_folder(self, folder_id):
         StubSession.calls.append(("rmdir", folder_id))
         if StubSession.rmdir_error:
@@ -80,6 +88,15 @@ class StubSession:
         if entry_id in StubSession.move_errors:
             raise owa.OwaError(StubSession.move_errors[entry_id])
         return {"entry_id": entry_id, "subject": f"Sujet {entry_id}"}
+
+    def create_event(self, subject, start, end, show_as, body, html, dry_run):
+        StubSession.calls.append(("create", subject, start, end, show_as, body, html, dry_run))
+        if subject == "Interdit":
+            raise owa.OwaError("OWA a répondu 400")
+        exists = subject == "Déjà là"
+        return {"entry_id": "" if dry_run and not exists else "EV-1", "subject": subject, "start": start,
+                "end": end, "location": "", "organizer": "", "all_day": False, "recurring": False,
+                "teams": False, "show_as": show_as, "created": not dry_run and not exists}
 
     def appointments_between(self, start, end):
         StubSession.calls.append(("calendar", start, end))
@@ -107,8 +124,9 @@ class CliTests(unittest.TestCase):
     def test_every_command_has_help(self):
         for cmd in ([], ["stores"], ["folders"], ["mail", "list"], ["mail", "read"], ["mail", "search"],
                     ["mail", "forward"], ["mail", "move"], ["contacts", "list"], ["contacts", "search"],
-                    ["contacts", "resolve"], ["invitations"], ["calendar", "list"], ["calendar", "forward"],
-                    ["browser", "login"], ["browser", "start"], ["browser", "stop"], ["browser", "status"]):
+                    ["contacts", "resolve"], ["invitations"], ["calendar", "list"], ["calendar", "create"],
+                    ["calendar", "forward"], ["mkdir"], ["rmdir"], ["browser", "login"], ["browser", "start"],
+                    ["browser", "stop"], ["browser", "status"]):
             self.assertEqual(self.run_cli(*cmd, "--help").exit_code, 0, cmd)
 
     def test_mail_list_json_and_text(self):
@@ -159,8 +177,9 @@ class CliTests(unittest.TestCase):
                           ("mkdir", "C", "ID-DEST")])
 
     def test_mkdir_dry_run_and_failure(self):
-        result = self.run_cli("mkdir", "X", "--dry-run")
-        self.assertIn("Serait créé", result.output)
+        result = self.run_cli("mkdir", "X", "Déjà là", "--dry-run")
+        self.assertIn("Serait créé dans la racine : « X »", result.output)
+        self.assertIn("Existe déjà dans la racine : « Déjà là »", result.output)
         self.assertFalse([c for c in StubSession.calls if c[0] == "mkdir"])
         result = self.run_cli("mkdir", "Interdit", "Ok")
         self.assertEqual(result.exit_code, 1)
@@ -177,6 +196,21 @@ class CliTests(unittest.TestCase):
         self.assertEqual([c for c in StubSession.calls if c[0] == "rmdir"], [("rmdir", "ID-DEST")])
         StubSession.rmdir_error = True
         self.assertEqual(self.run_cli("rmdir", "projets 2025", "Inconnu").exit_code, 1)
+
+    def test_rmdir_dry_run_refuses_non_empty_folder(self):
+        StubSession.rmdir_error = True
+        result = self.run_cli("rmdir", "projets 2025", "--dry-run")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("Non vide : 3 élément(s), 1 sous-dossier(s)", result.output)
+        self.assertNotIn("Serait retiré", result.output)
+        self.assertFalse([c for c in StubSession.calls if c[0] == "rmdir"])
+
+    def test_contacts_search_other_folder_is_refused_before_opening_a_session(self):
+        with mock.patch.object(cli_linux, "OwaSession", side_effect=AssertionError("session ouverte")):
+            result = self.run_cli("contacts", "search", "jean", "--folder", "Autre")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("Seul le dossier Contacts", result.output)
+        self.assertEqual(StubSession.calls, [])
 
     def test_move_reports_real_folder_name(self):
         result = self.run_cli("mail", "move", "A", "B", "--to", "projets 2025")
@@ -216,10 +250,62 @@ class CliTests(unittest.TestCase):
             self.assertEqual([a["entry_id"] for a in teams], ["E1"])
         self.assertEqual(self.run_cli("calendar", "list", "--from", "2026-12-31", "--to", "2026-12-01").exit_code, 2)
 
+    def test_calendar_create_passes_everything_and_clears_cache(self):
+        with mock.patch.object(cli_linux.cache, "clear") as clear:
+            result = self.run_cli("calendar", "create", "Rédaction", "--start", "2026-08-19 14:00",
+                                  "--duration", "1h30", "--show-as", "free", "--body", "☐ Plan")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("Créé : « Rédaction », 19/08/2026 14:00 → 15:30, affiché « disponible ».", result.output)
+        self.assertIn("id EV-1", result.output)
+        self.assertEqual(StubSession.calls[0], (
+            "create", "Rédaction", dt.datetime(2026, 8, 19, 14), dt.datetime(2026, 8, 19, 15, 30),
+            "free", "☐ Plan", False, False))
+        clear.assert_called_once()
+
+    def test_calendar_create_defaults_end_and_body_from_stdin(self):
+        with mock.patch.object(cli_linux.cache, "clear"):
+            result = self.runner.invoke(cli_linux.cli, [
+                "calendar", "create", "Rédaction", "--start", "19/08/2026 23:30", "--end", "2026-08-20 00:30",
+                "--body-file", "-", "--html", "--json"], input="<p>Plan</p>")
+            self.assertEqual(result.exit_code, 0, result.output)
+            data = json.loads(result.output)
+            self.assertEqual((data["start"], data["end"], data["show_as"], data["created"]),
+                             ("2026-08-19 23:30", "2026-08-20 00:30", "busy", True))
+            self.assertEqual(StubSession.calls[0][5:7], ("<p>Plan</p>", True))
+            StubSession.calls = []
+            self.run_cli("calendar", "create", "Point", "--start", "2026-08-19 09:00")
+            self.assertEqual(StubSession.calls[0][3], dt.datetime(2026, 8, 19, 9, 30))  # 30 minutes par défaut
+
+    def test_calendar_create_existing_and_dry_run_leave_cache_alone(self):
+        with mock.patch.object(cli_linux.cache, "clear") as clear:
+            result = self.run_cli("calendar", "create", "Déjà là", "--start", "2026-08-19 14:00")
+            self.assertIn("Existe déjà : « Déjà là »", result.output)
+            result = self.run_cli("calendar", "create", "Rédaction", "--start", "2026-08-19 14:00", "--dry-run")
+            self.assertIn("À créer : « Rédaction »", result.output)
+            self.assertNotIn("id ", result.output)
+            self.assertTrue(StubSession.calls[-2][7])  # dry_run transmis (dernier appel : close)
+        clear.assert_not_called()
+
+    def test_calendar_create_refuses_bad_usage_before_any_call(self):
+        for args in (["--start", "2026-08-19"],                                    # pas d'heure
+                     ["--start", "2026-08-19 14:00", "--duration", "1h", "--end", "2026-08-19 15:00"],
+                     ["--start", "2026-08-19 14:00", "--end", "2026-08-19 13:00"],  # fin avant début
+                     ["--start", "2026-08-19 14:00", "--duration", "bientôt"],
+                     ["--start", "2026-08-19 14:00", "--duration", "0"],
+                     ["--start", "2026-08-19 14:00", "--show-as", "libre"],
+                     ["--start", "2026-08-19 14:00", "--body", "a", "--body-file", "-"],
+                     []):
+            result = self.run_cli("calendar", "create", "Rédaction", *args)
+            self.assertEqual(result.exit_code, 2, (args, result.output))
+        self.assertEqual(StubSession.calls, [])
+        result = self.run_cli("calendar", "create", "Interdit", "--start", "2026-08-19 14:00")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("OWA a répondu 400", result.output)
+
     def test_browser_errors_become_clean_messages(self):
         class Boom(Exception):
             pass
-        with mock.patch.object(cli_linux.owa, "_playwright_error", return_value=Boom), \
+        with mock.patch.object(cli_linux.owa, "playwright_error", return_value=Boom), \
                 mock.patch.object(StubSession, "list_mails", side_effect=Boom("Target closed\nstack…")):
             result = self.run_cli("mail", "list")
         self.assertEqual(result.exit_code, 1)

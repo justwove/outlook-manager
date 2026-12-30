@@ -5,11 +5,12 @@ from __future__ import annotations
 import datetime as dt
 import html as _html
 import re
-import unicodedata
 
 import pythoncom
 import pywintypes
 import win32com.client
+
+from .common import TEAMS_RE, norm
 
 
 class OutlookError(RuntimeError):
@@ -55,14 +56,6 @@ DEFAULT_FOLDERS = {
     "taches": 13,
 }
 
-TEAMS_RE = re.compile(
-    r"teams\.microsoft\.com/l/meetup-join"
-    r"|teams\.live\.com/meet"
-    r"|r[ée]union\s+microsoft\s+teams"
-    r"|microsoft\s+teams\s+meeting",
-    re.IGNORECASE,
-)
-
 DASL_SUBJECT = "urn:schemas:httpmail:subject"
 DASL_BODY = "urn:schemas:httpmail:textdescription"
 DASL_FROM_NAME = "urn:schemas:httpmail:fromname"
@@ -82,13 +75,6 @@ DASL_CONTACT_FIELDS = (
     "urn:schemas:contacts:email3",
     "urn:schemas:contacts:o",         # société
 )
-
-
-def norm(text: str) -> str:
-    """Normalise pour comparaison : minuscules, sans accents, espaces réduits."""
-    text = unicodedata.normalize("NFKD", text or "")
-    text = "".join(c for c in text if not unicodedata.combining(c))
-    return " ".join(text.lower().split())
 
 
 def to_datetime(value):

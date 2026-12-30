@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
-from outlook_manager import owa  # noqa: E402
+from outlook_manager import owa, owa_mapping  # noqa: E402
 
 
 class FakeSession(owa.OwaSession):
@@ -34,100 +34,6 @@ MAIL = {
     "HasAttachments": True,
     "Attachments": [{"Name": "devis.pdf", "IsInline": False}, {"Name": "logo.png", "IsInline": True}],
 }
-
-
-class MappingTests(unittest.TestCase):
-    def test_mail_to_dict(self):
-        d = owa.mail_to_dict(MAIL)
-        self.assertEqual(d["entry_id"], "AAA=/+")
-        self.assertEqual(d["sender"], "Jean")
-        self.assertEqual(d["sender_email"], "jean@example.test")
-        self.assertTrue(d["unread"])
-        self.assertEqual(d["attachments"], ["devis.pdf"])  # l'image inline est masquée
-        self.assertIsInstance(d["received"], dt.datetime)
-        self.assertIsNone(d["received"].tzinfo)
-
-    def test_parse_utc_converts_to_local_naive(self):
-        got = owa.parse_utc("2026-12-29T08:30:00Z")
-        expected = dt.datetime(2026, 12, 29, 8, 30, tzinfo=dt.timezone.utc).astimezone().replace(tzinfo=None)
-        self.assertEqual(got, expected)
-        self.assertEqual(owa.parse_utc({"DateTime": "2026-12-29T08:30:00.0000000", "TimeZone": "UTC"}), expected)
-        self.assertIsNone(owa.parse_utc(None))
-
-    def test_event_all_day_not_shifted(self):
-        e = {"Id": "e1", "Subject": "Congé", "IsAllDay": True, "Type": "SingleInstance",
-             "Start": {"DateTime": "2026-12-30T00:00:00.0000000"}, "End": {"DateTime": "2026-12-31T00:00:00.0000000"}}
-        d = owa.event_to_dict(e)
-        self.assertEqual(d["start"], dt.datetime(2026, 12, 30))
-        self.assertTrue(d["all_day"])
-        self.assertFalse(d["recurring"])
-
-    def test_event_teams_and_recurring(self):
-        e = {"Id": "e2", "Subject": "Point", "IsAllDay": False, "Type": "Occurrence", "SeriesMasterId": "m",
-             "IsOnlineMeeting": True, "OnlineMeetingProvider": "TeamsForBusiness",
-             "Start": {"DateTime": "2026-12-30T09:00:00"}, "End": {"DateTime": "2026-12-30T09:30:00"},
-             "Location": {"DisplayName": "Microsoft Teams Meeting"}, "Organizer": {"EmailAddress": {"Name": "Sasha"}}}
-        d = owa.event_to_dict(e)
-        self.assertTrue(d["teams"])
-        self.assertTrue(d["recurring"])
-        self.assertEqual(d["organizer"], "Sasha")
-        self.assertFalse(owa.event_to_dict({"Id": "x", "Start": {}, "End": {}})["teams"])
-
-    def test_person_mapping(self):
-        p = {"DisplayName": "Marie Dupont", "CompanyName": "ACME", "JobTitle": "RSSI",
-             "Department": "SSI", "PersonType": {"Class": "Person", "Subclass": "OrganizationUser"},
-             "ScoredEmailAddresses": [{"Address": "autre@x.test", "RelevanceScore": 1},
-                                      {"Address": "marie@acme.test", "RelevanceScore": 9}],
-             "Phones": [{"Type": "Mobile", "Number": "0600"}, {"Type": "Business", "Number": "0100"}]}
-        d = owa.person_to_dict(p)
-        self.assertEqual(d["smtp"], "marie@acme.test")
-        self.assertEqual((d["phone"], d["mobile"]), ("0100", "0600"))
-        self.assertEqual(d["gal"], "annuaire")
-        self.assertEqual(owa.person_to_dict({"PersonType": {"Class": "Group"}})["type"], "liste de distribution")
-
-    def test_contact_mapping(self):
-        d = owa.contact_to_dict({"Id": "c", "DisplayName": "Paul", "EmailAddresses": [{"Address": "p@x.test"}],
-                                 "BusinessPhones": ["0102"], "MobilePhone1": "0603"})
-        self.assertEqual((d["emails"], d["phone"], d["mobile"]), (["p@x.test"], "0102", "0603"))
-
-
-class TextTests(unittest.TestCase):
-    def test_html_to_text(self):
-        html = ("<html><head><style>p{color:red}</style></head><body><p>Bonjour&nbsp;Jean,</p>"
-                "<div>Ligne 2<br>Ligne 3</div><table><tr><td>a</td><td>b</td></tr></table>"
-                "<script>x()</script></body></html>")
-        text = owa.html_to_text(html)
-        self.assertIn("Bonjour Jean,", text)
-        self.assertIn("Ligne 2\nLigne 3", text)
-        self.assertNotIn("color", text)
-        self.assertNotIn("x()", text)
-        self.assertEqual(owa.html_to_text("texte brut"), "texte brut")
-        self.assertEqual(owa.html_to_text(""), "")
-
-    def test_html_to_text_links_and_broken_markup(self):
-        text = owa.html_to_text('<p>Voir <a href="https://x.test/doc">le document</a> et '
-                                '<a href="https://y.test">https://y.test</a><br/>fin</p>')
-        self.assertIn("le document <https://x.test/doc>", text)
-        self.assertEqual(text.count("https://y.test"), 1)  # lien déjà lisible : pas de doublon
-        self.assertIn("\nfin", text)
-        long_link = "https://suivi.test/" + "a" * 400
-        self.assertNotIn("suivi.test", owa.html_to_text(f'<a href="{long_link}">Cliquer</a>'))
-        # <head> jamais refermé : le corps doit rester lisible
-        self.assertEqual(owa.html_to_text("<html><head><style>x{}</style><body><p>Bonjour</p>"), "Bonjour")
-
-    def test_safe_filename_and_write_unique(self):
-        import tempfile
-        self.assertEqual(owa.safe_filename("../../etc/passwd"), "passwd")
-        self.assertEqual(owa.safe_filename("C:\\tmp\\devis.pdf"), "devis.pdf")
-        self.assertEqual(owa.safe_filename(".."), "piece-jointe")
-        self.assertEqual(owa.safe_filename(None), "piece-jointe")
-        with tempfile.TemporaryDirectory() as tmp:
-            first = owa.write_unique(tmp, "a.pdf", b"1")
-            second = owa.write_unique(tmp, "a.pdf", b"2")
-            self.assertNotEqual(first, second)
-            self.assertTrue(second.endswith("a (2).pdf"))
-            with open(first, "rb") as handle:
-                self.assertEqual(handle.read(), b"1")  # jamais écrasé
 
 
 class RequestTests(unittest.TestCase):
@@ -250,9 +156,6 @@ class RequestTests(unittest.TestCase):
         self.assertEqual([m["entry_id"] for m in out], ["m1", "m4"])
         with self.assertRaises(owa.OwaError):
             s.search_mails("inbox")  # aucune condition
-
-    def test_kql_quote_strips_breaking_characters(self):
-        self.assertEqual(owa.kql_quote('a "b" c\\d'), '"a b c d"')
 
     def test_pagination_follows_next_link_lazily(self):
         pages = {"/me/x": {"value": [1, 2], "@odata.nextLink": "https://outlook.office.com/api/v2.0/me/x?$skip=2"},
@@ -406,62 +309,6 @@ class RetryTests(unittest.TestCase):
         self.assertTrue(seen["url"].startswith("/api/"))     # toujours relatif à l'origine de la page
 
 
-class BrowserProcessTests(unittest.TestCase):
-    def test_own_chrome_recognised_even_with_rewritten_cmdline(self):
-        profile = "/home/u/.local/share/outlook-manager/chrome-profile"
-        with mock.patch.object(owa, "profile_dir", return_value=profile):
-            # Chrome réécrit sa ligne de commande en une chaîne séparée par des espaces
-            flat = f"/opt/chrome --headless=new --user-data-dir={profile} --remote-debugging-port=9223 about:blank "
-            with mock.patch.object(owa, "_cmdline", return_value=flat):
-                self.assertTrue(owa._is_own(1))
-            child = f"/opt/chrome --type=renderer --user-data-dir={profile} "
-            with mock.patch.object(owa, "_cmdline", return_value=child):
-                self.assertFalse(owa._is_own(1))       # processus enfant
-            other = f"/opt/chrome --user-data-dir={profile}-autre "
-            with mock.patch.object(owa, "_cmdline", return_value=other):
-                self.assertFalse(owa._is_own(1))       # autre profil au nom voisin
-            with mock.patch.object(owa, "_cmdline", return_value=""):
-                self.assertFalse(owa._is_own(1))
-
-    def test_cdp_command_fails_quietly_without_browser(self):
-        with mock.patch.dict(os.environ, {"OLM_CDP_PORT": "1"}):
-            self.assertFalse(owa.cdp_command("Browser.close"))
-
-    def test_emergency_exit_stops_chrome_only_when_in_charge(self):
-        for in_charge in (True, False):
-            with mock.patch.object(owa, "browser_stop") as stop, mock.patch.object(owa.os, "_exit") as leave:
-                owa.stop_on_exit(in_charge)
-                try:
-                    owa.emergency_exit(15)
-                finally:
-                    owa.stop_on_exit(False)
-                self.assertEqual(stop.called, in_charge)
-                leave.assert_called_once_with(143)
-
-
-class LockTests(unittest.TestCase):
-    def test_lock_is_exclusive_between_processes_and_reentrant(self):
-        import subprocess
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"XDG_DATA_HOME": tmp}):
-            with owa.exclusive():
-                with owa.exclusive():        # réentrant dans le même processus
-                    pass
-                code = ("import sys; sys.path.insert(0, %r); from outlook_manager import owa\n"
-                        "try:\n    owa.acquire_lock(0.3)\n    print('pris')\n"
-                        "except owa.OwaError:\n    print('refusé')") % os.path.join(os.path.dirname(__file__), "..", "src")
-                out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
-                                     env=dict(os.environ)).stdout.strip()
-                self.assertEqual(out, "refusé")
-            out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
-                                 env=dict(os.environ)).stdout.strip()
-            self.assertEqual(out, "pris")
-
-
-if __name__ == "__main__":
-    unittest.main()
-
-
 class CreateFolderTests(unittest.TestCase):
     def test_creates_under_parent_with_name_as_is(self):
         s = FakeSession([("/me/mailfolders/ID-P/childfolders", lambda params: {"value": []} if params else
@@ -493,6 +340,86 @@ class CreateFolderTests(unittest.TestCase):
             s.create_folder("Nouveau")
 
 
+class CreateEventTests(unittest.TestCase):
+    START, END = dt.datetime(2026, 8, 19, 14, 0), dt.datetime(2026, 8, 19, 16, 0)
+
+    @staticmethod
+    def session(existing=(), made=None):
+        answer = {"Id": "EV-1", "Subject": "Rédaction", "ShowAs": "Free",
+                  # la réponse réelle donne l'heure du fuseau du rendez-vous, pas de l'UTC
+                  "Start": {"DateTime": "2026-08-19T14:00:00.0000000", "TimeZone": "Europe/Paris"},
+                  "End": {"DateTime": "2026-08-19T16:00:00.0000000", "TimeZone": "Europe/Paris"}}
+        return FakeSession([("/me/calendarview", {"value": list(existing)}),
+                            ("/me/events", answer if made is None else made)])
+
+    def existing(self, subject="Rédaction", start=None, show_as="Tentative"):
+        utc = lambda value: {"DateTime": value.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")}  # noqa: E731
+        return {"Id": "EV-0", "Subject": subject, "ShowAs": show_as,
+                "Start": utc(start or self.START), "End": utc(self.END)}
+
+    def test_posts_an_appointment_without_attendees(self):
+        s = self.session()
+        with mock.patch.object(owa_mapping, "local_zone", return_value="Europe/Paris"):
+            got = s.create_event("  Rédaction  ", self.START, self.END, "free", "☐ Plan\n☐ Relecture")
+        method, path, _, body, _ = s.calls[-1]
+        self.assertEqual((method, path), ("POST", "/me/events"))
+        self.assertEqual(body, {
+            "Subject": "Rédaction", "ShowAs": "Free",
+            "Start": {"DateTime": "2026-08-19T14:00:00", "TimeZone": "Europe/Paris"},
+            "End": {"DateTime": "2026-08-19T16:00:00", "TimeZone": "Europe/Paris"},
+            "Body": {"ContentType": "Text", "Content": "☐ Plan\n☐ Relecture"}})
+        self.assertNotIn("Attendees", body)
+        self.assertEqual((got["entry_id"], got["show_as"], got["created"]), ("EV-1", "free", True))
+        self.assertEqual((got["start"], got["end"]), (self.START, self.END))  # pas décalées
+
+    def test_html_body_and_utc_when_zone_unknown(self):
+        s = self.session()
+        with mock.patch.object(owa_mapping, "local_zone", return_value=None):
+            s.create_event("Rédaction", self.START, self.END, body="<ul><li>Plan</li></ul>", html=True)
+        body = s.calls[-1][3]
+        self.assertEqual(body["Body"]["ContentType"], "HTML")
+        self.assertEqual(body["ShowAs"], "Busy")
+        self.assertEqual(body["Start"]["TimeZone"], "UTC")
+        expected = self.START.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        self.assertEqual(body["Start"]["DateTime"], expected)
+
+    def test_no_body_key_without_content(self):
+        s = self.session()
+        s.create_event("Rédaction", self.START, self.END)
+        self.assertNotIn("Body", s.calls[-1][3])
+
+    def test_same_subject_and_hours_is_not_created_twice(self):
+        s = self.session(existing=[self.existing(subject="RÉDACTION")])
+        got = s.create_event("rédaction", self.START, self.END, "free")
+        self.assertEqual((got["entry_id"], got["created"], got["show_as"]), ("EV-0", False, "tentative"))
+        self.assertEqual([c[0] for c in s.calls], ["GET"])
+
+    def test_other_subject_or_other_hours_is_created(self):
+        other_start = self.existing(start=self.START + dt.timedelta(minutes=30))
+        s = self.session(existing=[self.existing(subject="Autre chose"), other_start,
+                                   dict(self.existing(), IsCancelled=True)])
+        self.assertTrue(s.create_event("Rédaction", self.START, self.END)["created"])
+
+    def test_dry_run_checks_without_posting(self):
+        s = self.session()
+        got = s.create_event("Rédaction", self.START, self.END, "oof", dry_run=True)
+        self.assertEqual((got["entry_id"], got["created"], got["show_as"]), ("", False, "oof"))
+        self.assertEqual([c[0] for c in s.calls], ["GET"])
+
+    def test_rejects_bad_input_without_any_call(self):
+        s = self.session()
+        for args in (("", self.START, self.END), ("x" * 256, self.START, self.END),
+                     ("Rédaction", self.END, self.START), ("Rédaction", self.START, self.START),
+                     ("Rédaction", self.START, self.END, "libre")):
+            with self.assertRaises(owa.OwaError):
+                s.create_event(*args)
+        self.assertEqual(s.calls, [])
+
+    def test_unconfirmed_creation_is_an_error(self):
+        s = self.session(made={})
+        with self.assertRaises(owa.OwaError):
+            s.create_event("Rédaction", self.START, self.END)
+
 class RemoveEmptyFolderTests(unittest.TestCase):
     EMPTY = {"DisplayName": "Vieux", "TotalItemCount": 0, "ChildFolderCount": 0}
 
@@ -523,3 +450,35 @@ class RemoveEmptyFolderTests(unittest.TestCase):
         s = FakeSession([("/me/mailfolders/ID-F/move", None), ("/me/mailfolders/ID-F", self.EMPTY)])
         with self.assertRaises(owa.OwaError):
             s.remove_empty_folder("ID-F")
+
+    def test_counts_are_read_only_and_refuse_system_or_unreadable_folders(self):
+        s = FakeSession([("/me/mailfolders/ID-F", {"DisplayName": "Vieux", "TotalItemCount": 3,
+                                                   "ChildFolderCount": 1})])
+        self.assertEqual(s.folder_counts("ID-F"), {"name": "Vieux", "items": 3, "children": 1})
+        self.assertEqual([c[0] for c in s.calls], ["GET"])
+        for bad in ("inbox", "msgfolderroot"):
+            with self.assertRaises(owa.OwaError):
+                s.folder_counts(bad)
+        s = FakeSession([("/me/mailfolders/ID-F", {"DisplayName": "C"})])
+        with self.assertRaises(owa.OwaError):
+            s.folder_counts("ID-F")
+
+
+class FolderExistsTests(unittest.TestCase):
+    def test_finds_existing_folder_ignoring_case_and_accents_without_writing(self):
+        s = FakeSession([("/me/mailfolders/ID-P/childfolders",
+                          {"value": [{"Id": "ID-X", "DisplayName": "Équipe 🙂"}]})])
+        self.assertEqual(s.folder_exists(" équipe  🙂 ", "ID-P"), {"id": "ID-X", "name": "Équipe 🙂"})
+        self.assertIsNone(s.folder_exists("Autre", "ID-P"))
+        self.assertEqual({c[0] for c in s.calls}, {"GET"})
+
+    def test_invalid_name_is_refused_without_any_call(self):
+        s = FakeSession([])
+        for bad in ("", "  ", "x" * 256):
+            with self.assertRaises(owa.OwaError):
+                s.folder_exists(bad)
+        self.assertEqual(s.calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

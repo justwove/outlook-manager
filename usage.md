@@ -165,8 +165,9 @@ olm invitations --limit 100 --cache 3600               # cache d'une heure
   `--cache` reste prioritaire sur la variable.
 - Contrepartie : les données peuvent dater de SECONDES au plus (un rendez-vous
   créé entre-temps n'apparaît pas avant l'expiration).
-- Le cache est propre à votre session Windows
-  (`%LOCALAPPDATA%\outlook-manager\cache`) et se purge tout seul.
+- Le cache est propre à votre compte (`%LOCALAPPDATA%\outlook-manager\cache`
+  sous Windows, `~/.cache/outlook-manager/cache` sous Linux) et se purge tout
+  seul.
 
 ## Transférer
 
@@ -222,6 +223,34 @@ ces différences :
 | `rmdir` | **Linux seulement** : `olm rmdir DOSSIER… [--dry-run]` ; ne retire qu'un dossier vide (ni mail ni sous-dossier) et le met dans les éléments supprimés, rien n'est effacé |
 | `mail forward` | `--to` accepte une adresse ou un nom résolu dans l'annuaire ; sans `--send` : brouillon enregistré dans Brouillons et ouvert dans le navigateur |
 | `calendar forward` | `--send` obligatoire |
+| `calendar create` | **Linux seulement** : `olm calendar create OBJET --start "AAAA-MM-JJ HH:MM" [--duration 1h30 \| --end DATE] [--show-as free\|tentative\|busy\|oof\|elsewhere] [--body TEXTE \| --body-file FICHIER] [--html] [--dry-run]` ; crée un rendez-vous **sans participant** (rien n'est envoyé à personne), 30 minutes par défaut ; `--show-as free` réserve le créneau en laissant la personne « disponible » ; `--body-file -` lit le contenu sur l'entrée standard ; un rendez-vous de même objet aux mêmes heures n'est pas créé deux fois |
 | `contacts search --gal` | annuaire + correspondants fréquents (`gal` : `annuaire` ou `contacts fréquents`) |
-| Écritures | un déplacement ou un transfert n'est jamais rejoué si OWA n'a pas répondu : le message d'erreur demande de vérifier avant de relancer |
+| `contacts list` / `search` | seul le dossier Contacts principal est géré (`--folder` autre : erreur) |
+| Détection Teams | fondée sur les métadonnées de la réunion (lien, fournisseur, lieu), sans lecture du corps |
+| Sorties JSON | `type` d'un mail vaut `mail` ou `réunion` ; clés en plus : `attachment_errors` (`mail read`), `draft_id` et `link` (`mail forward`), `show_as` et `created` (`calendar create`) |
+| Plafonds | une recherche parcourt au plus 5 000 mails, `invitations` 2 000, `calendar list` rend au plus 5 000 rendez-vous |
+| Cache | `calendar create` vide le cache : le rendez-vous créé apparaît tout de suite dans `calendar list` |
+| Écritures | un déplacement, une création ou un transfert n'est jamais rejoué si OWA n'a pas répondu : le message d'erreur demande de vérifier avant de relancer |
 | Variables | `OLM_CHROME`, `OLM_CHROME_ARGS`, `OLM_CDP_PORT`, `OLM_PASSWORD_STORE` (défaut `gnome-libsecret`), `OLM_API_VERSION`, `OLM_CACHE_TTL`, `OLM_LOCK_TIMEOUT` (défaut 300 s), `OLM_OPEN_DRAFT` |
+
+### Créer un rendez-vous (Linux)
+
+```bash
+olm calendar create "Rédaction du rapport" --start "2026-08-19 14:00" --duration 2h --show-as free
+olm calendar create "Point projet" --start "19/08/2026 09:00" --end "19/08/2026 09:45" --dry-run
+printf 'Objectif\n\n- plan\n- relecture\n' | olm calendar create "Rapport" \
+    --start "2026-08-20 10:00" --duration 1h30 --body-file -
+```
+
+- Le rendez-vous n'a aucun participant : il n'apparaît que dans votre agenda
+  et rien n'est envoyé. `olm` ne crée pas de réunion.
+- `--show-as` règle la disponibilité vue par les autres : `busy` (occupé, par
+  défaut), `free` (disponible), `tentative` (provisoire), `oof` (absent),
+  `elsewhere` (travaille ailleurs). Avec `free`, le créneau est réservé dans
+  votre agenda sans vous rendre indisponible.
+- Durée : `90` (minutes), `45m`, `2h`, `1h30` ; 30 minutes si ni `--duration`
+  ni `--end` ne sont donnés.
+- Contenu : `--body "texte"` ou `--body-file FICHIER` (`-` pour l'entrée
+  standard) ; `--html` si le contenu est du HTML.
+- Relancer la même commande ne crée pas de doublon : un rendez-vous de même
+  objet aux mêmes heures est signalé « Existe déjà ».
