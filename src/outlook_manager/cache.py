@@ -1,10 +1,11 @@
 """Cache local à durée de vie (TTL) pour les listings coûteux.
 
-Opt-in : via l'option --cache SECONDES d'une commande, ou la variable
-d'environnement OLM_CACHE_TTL (défaut pour toutes les commandes qui le
-supportent). Les résultats sont stockés par requête (commande + paramètres)
-dans %LOCALAPPDATA%\\outlook-manager\\cache et réutilisés tant qu'ils sont
-plus récents que le TTL demandé.
+Actif par défaut (300 s) : l'option --cache SECONDES d'une commande, ou la
+variable d'environnement OLM_CACHE_TTL, règle la durée ; 0 le désactive. Les
+résultats sont stockés par requête (commande + paramètres) dans
+%LOCALAPPDATA%\\outlook-manager\\cache sous Windows, sinon dans
+$XDG_CACHE_HOME (à défaut ~/.cache) puis outlook-manager/cache, et réutilisés
+tant qu'ils sont plus récents que le TTL demandé.
 """
 
 from __future__ import annotations
@@ -31,7 +32,10 @@ def default_ttl():
 
 
 def _cache_dir():
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    base = os.environ.get("LOCALAPPDATA")
+    if not base:  # Linux : XDG, sinon ~/.cache
+        base = os.environ.get("XDG_CACHE_HOME") or os.path.join(
+            os.path.expanduser("~"), ".cache")
     return os.path.join(base, "outlook-manager", "cache")
 
 
@@ -83,7 +87,10 @@ def put(key_parts, rows, date_fields=()):
     directory = _cache_dir()
     path = _path(key_parts)
     try:
-        os.makedirs(directory, exist_ok=True)
+        # Le dossier contient des objets de rendez-vous : lisible par soi seul.
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        if os.name != "nt":
+            os.chmod(directory, 0o700)
         temporary = path + ".tmp"
         with open(temporary, "w", encoding="utf-8") as handle:
             json.dump({"created": time.time(), "rows": serializable}, handle,
@@ -92,6 +99,21 @@ def put(key_parts, rows, date_fields=()):
         _prune(directory)
     except OSError:
         pass
+
+
+def clear():
+    """Vide le cache : à appeler après une écriture qui périme les listings."""
+    directory = _cache_dir()
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    for name in names:
+        if name.endswith(".json"):
+            try:
+                os.remove(os.path.join(directory, name))
+            except OSError:
+                continue
 
 
 def _prune(directory):
